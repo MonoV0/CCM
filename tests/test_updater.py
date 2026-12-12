@@ -32,7 +32,7 @@ async def test_update_admin_only_and_reply_before_stop(modules, monkeypatch, act
 @pytest.mark.parametrize('modules', ['channel_manager'], indirect=True)
 async def test_dispatch_uses_fixed_systemd_unit(modules, monkeypatch):
     updater = importlib.import_module('updater')
-    spawn = AsyncMock(return_value=NS(wait=AsyncMock(return_value=0)))
+    spawn = AsyncMock(return_value=NS(communicate=AsyncMock(return_value=(b'', b'')), returncode=0))
     monkeypatch.setattr(updater.asyncio, 'create_subprocess_exec', spawn)
     assert await updater.request_update()
     assert spawn.call_args.args == ('systemctl', '--user', 'start', '--no-block', 'ccm-update.service')
@@ -58,6 +58,8 @@ if name == 'git':
     elif args == ['rev-parse', '--git-path', 'ccm-update.lock']: print('.git/ccm-update.lock')
     elif args == ['branch', '--show-current']: print('feature' if scenario == 'wrong_branch' else 'main')
     elif args[0] == 'status': print(' M commands.py' if scenario == 'dirty' else '', end='')
+    elif args[0] == 'fetch': pass
+    elif args[0] == 'merge-base': pass
     elif args[0] == 'pull' and scenario == 'pull_failure': sys.exit(1)
     else: print('abc123')
 elif name == 'flock' and scenario == 'locked': sys.exit(1)

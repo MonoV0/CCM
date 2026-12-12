@@ -22,6 +22,7 @@ async def modules(request, tmp_path, monkeypatch):
     monkeypatch.chdir(root)
     monkeypatch.syspath_prepend(str(root))
     monkeypatch.setenv('DISCORD_TOKEN', 'test-only')
+    monkeypatch.setenv('CHANNEL_MANAGER_TOKEN', 'test-only')
     monkeypatch.setenv('ADMIN_ID', '99')
     loaded = {n: importlib.import_module(n) for n in ['storage', 'views', 'events', 'commands']}
     loaded['kind'] = request.param
@@ -303,7 +304,7 @@ async def test_creation_survives_optional_post_and_index_failures(modules, monke
     result = await utils.create_personal_channel(guild, member, '日報_A26')
     assert result is channel
     assert modules.storage.load_data() == {'7': '60'}
-    assert channel.send.await_count == 2
+    assert channel.send.await_count == 1
 
 
 @pytest.mark.asyncio

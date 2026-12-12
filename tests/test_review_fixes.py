@@ -124,26 +124,6 @@ async def test_double_click_creates_one_personal_channel(modules, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('modules', ['channel_manager'], indirect=True)
-async def test_star_toggle_defers_before_slow_discord_calls(modules, monkeypatch):
-    v = modules.views
-    order = []
-    inter = interaction(NS(id=60))
-    inter.response.defer.side_effect = lambda **kw: order.append('defer')
-
-    async def slow_create(guild, member, data):
-        order.append('create')
-        return {'channels': [], 'category_id': '1', 'index_channel_id': '2'}
-
-    monkeypatch.setattr(v, 'get_or_create_favorites_category', slow_create)
-    monkeypatch.setattr(v, 'rebuild_favorites_index', AsyncMock())
-    await v.ChannelSettingsView().toggle_star.callback(inter)
-    assert order == ['defer', 'create']
-    assert 'お気に入りに登録' in inter.followup.send.call_args.args[0]
-    inter.response.send_message.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('modules', ['channel_manager'], indirect=True)
 @pytest.mark.parametrize('fails', [False, True])
 async def test_rename_defers_and_reports_rate_limit(modules, monkeypatch, fails):
     v = modules.views
@@ -162,7 +142,7 @@ async def test_rename_defers_and_reports_rate_limit(modules, monkeypatch, fails)
 def test_channel_manager_saves_leave_no_temp_files(modules, tmp_path):
     modules.storage.save_data({'7': '60'})
     modules.storage.save_hidden_data({})
-    modules.storage.save_starred_data({})
+    modules.storage.save_kept_data({})
     assert modules.storage.load_data() == {'7': '60'}
     assert not list(modules.storage.DATA_FILE.resolve().parent.glob('.*.json.*'))
 

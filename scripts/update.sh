@@ -23,6 +23,12 @@ flock -n 9 || { echo 'An update is already running.' >&2; exit 1; }
 bot_services=(ccm-bot.service ccm-stage-bot.service)
 systemctl --user cat "${bot_services[@]}" >/dev/null
 
+# Verify remote reachability and fast-forward eligibility before stopping either Bot.
+timeout 120 git fetch origin main
+git merge-base --is-ancestor HEAD FETCH_HEAD || {
+    echo 'Local main contains commits absent from origin/main. Resolve manually.' >&2; exit 1;
+}
+
 restart_needed=0
 recover() {
     result=$?

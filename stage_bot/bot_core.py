@@ -38,7 +38,7 @@ intents = discord.Intents.default()
 intents.voice_states = True
 intents.message_content = True
 
-bot = commands.Bot(command_prefix="stagebot!", intents=intents)
+bot = commands.Bot(command_prefix="stagebot!", intents=intents, help_command=None)
 
 # 複数サーバーで動く前提のBotのため、固定の管理者IDではなく
 # Discord Developer Portal上のアプリケーション所有者を通知先として使う
@@ -52,9 +52,14 @@ async def notify_owner_error(title: str, error: BaseException) -> None:
     if BOT_OWNER_ID is None:
         return
     try:
-        owner = await bot.fetch_user(BOT_OWNER_ID)
-        snippet = tb[-1500:] if len(tb) > 1500 else tb
-        await owner.send(f"🚨 **{title}**\n```\n{snippet}\n```")
+        owner = bot.get_user(BOT_OWNER_ID) or await bot.fetch_user(BOT_OWNER_ID)
+        safe_title = title[:200]
+        header = f"🚨 **{safe_title}**\n```\n"
+        footer = "\n```"
+        max_body = max(0, 2000 - len(header) - len(footer))
+        safe_tb = tb.replace("```", "'''")
+        snippet = safe_tb[-max_body:] if len(safe_tb) > max_body else safe_tb
+        await owner.send(f"{header}{snippet}{footer}")
     except Exception:
         # 通知自体が失敗してもログには残っているので致命的にはしない
         pass

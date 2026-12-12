@@ -1,5 +1,7 @@
 [Unit]
 Description=CCM stage Discord Bot
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple

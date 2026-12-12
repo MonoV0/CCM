@@ -68,10 +68,10 @@ def save_entry(guild_id, entry):
     save_state(state)
 
 
-def active_pick_history(entry, config, *, now=None):
+def active_pick_history(entry, config, *, now=None, key='recent_picks'):
     now = now or datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=config['repeat_cooldown_hours'])
-    return {mid: timestamp for mid, timestamp in entry.get('recent_picks', {}).items()
+    return {mid: timestamp for mid, timestamp in entry.get(key, {}).items()
             if datetime.fromisoformat(timestamp) > cutoff}
 
 
@@ -102,8 +102,11 @@ async def pickup_history(guild, entry, config, destination=None):
         destination = destination or guild.get_channel(entry['channel_id'])
         if isinstance(destination, discord.TextChannel):
             after = datetime.now(timezone.utc) - timedelta(hours=config['repeat_cooldown_hours'])
-            async for previous in destination.history(limit=500, after=after):
-                remember_delivery(history, previous, guild.me.id)
+            try:
+                async for previous in destination.history(limit=500, after=after):
+                    remember_delivery(history, previous, guild.me.id)
+            except discord.HTTPException:
+                pass
     return history
 
 
@@ -111,10 +114,10 @@ def unpicked(messages, history):
     return [message for message in messages if str(message.id) not in history]
 
 
-def record_pick(guild_id, entry, history, message):
+def record_pick(guild_id, entry, history, message, *, key='recent_picks'):
     # 配信が成功した投稿だけを記録し、途中失敗後も成功分を再紹介しない。
     history[str(message.id)] = datetime.now(timezone.utc).isoformat()
-    entry['recent_picks'] = history
+    entry[key] = history
     save_entry(guild_id, entry)
 
 
@@ -142,12 +145,25 @@ def can_read(channel, member):
 def shared_audience(source, destination):
     """TLを見られるロール・メンバー全員が元チャンネルを読める場合だけ転載する。"""
     guild = source.guild
-    roles = [guild.default_role, *guild.roles]
+    dest_overwrites = getattr(destination, 'overwrites', None) or {}
+    if any(not isinstance(target, discord.Role) and overwrite.view_channel is True
+           and guild.get_member(target.id) is None
+           for target, overwrite in dest_overwrites.items()):
+        return False  # TLの個別閲覧者が未キャッシュなら公開範囲を確認できない。
+    roles = list(guild.roles) if guild.default_role in getattr(guild, 'roles', ()) else [guild.default_role, *guild.roles]
     if any(destination.permissions_for(role).view_channel and not can_read(source, role)
            for role in roles):
         return False
-    return all(not destination.permissions_for(member).view_channel or can_read(source, member)
-               for member in guild.members)
+    if any(destination.permissions_for(member).view_channel and not can_read(source, member)
+           for member in guild.members):
+        return False
+    src_overwrites = getattr(source, 'overwrites', None) or {}
+    return not any(
+        not isinstance(target, discord.Role)
+        and (overwrite.view_channel is False or overwrite.read_message_history is False)
+        and guild.get_member(target.id) is None
+        for target, overwrite in src_overwrites.items()
+    )
 
 
 class TimelineBoundaryError(ValueError):
@@ -331,7 +347,7 @@ async def ensure_timeline(guild, config):
         raise ValueError('timeline_settings.json の audience_role_names にあるロールが見つかりません')
     overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False),
                   guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True,
-                                                        read_message_history=True)}
+                                                        read_message_history=True, embed_links=True)}
     for role in roles:
         overwrites[role] = discord.PermissionOverwrite(view_channel=True, send_messages=False,
                                                       read_message_history=True)
