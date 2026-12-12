@@ -1,575 +1,323 @@
-# Discord管理bot一式（ステージbot ＋ 個人チャンネル管理bot）
+# CCM — Discord管理Bot一式（ステージBot ＋ 個人チャンネル管理Bot）
 
-## おみくじ用Excel出力
+コミュニティサーバー向けに2つの独立したDiscord Bot（`discord.py` / Python 3.10+）を運用するリポジトリです。  
+両Botは**別プロセス・別トークン**で動作し、互いに依存しません（最小権限で動作し、`Administrator` 権限は不要です）。
 
-個人チャンネル管理Botの管理者本人（ADMIN_ID）が `/omikuji_export` を実行すると、
-登録済み・非表示の個人チャンネルと学年カテゴリ内のテキストチャンネルの全履歴から、
-カスタム絵文字 `Ni_logo2W` または `Ni_logo1B` が付いた投稿を収集します。
-もう一度同じコマンドを実行すると進捗確認、完了後はExcelを本人だけに表示します。
-長時間の取得中もコマンドの応答期限に依存しません。
+| Bot | ディレクトリ | 主な役割 |
+| --- | --- | --- |
+| 一時ステージBot | `stage_bot/` | 指定ボイスチャンネルへの参加で一時ステージを自動作成し、コントロールパネル・パスワード/チケット招待・サブ管理者・配信告知・ログDLを提供 |
+| 個人チャンネル管理Bot | `channel_manager/` | オンボーディング→個人チャンネル作成・一覧管理・退出時アーカイブ/30日自動削除・審査付き招待・自動TL/日報ガチャ・おみくじExcel出力・`/update` 更新を提供 |
 
-- `start`: 開始番号（初期値1）。投稿の古い順に連番を付けます。
-- `refresh:True`: 完了した前回結果を破棄して再収集します。
-- Excelの「おみくじ」シートは「番号・文言・ユーザーID」の3列です。
-  ユーザーIDには投稿者の現在のユーザー名（例: monovo）を使用します。
-  Excel上で採否の選別・文言の編集・番号の変更ができます。
-- 出典URLと取得失敗チャンネルIDは別シートに記録します。
-- 両方のリアクションがあっても1投稿1件です。本文が空の投稿、スレッド内は対象外です。
-- Botにチャンネル閲覧・履歴閲覧権限とMESSAGE CONTENT INTENTが必要です。
-  権限不足などで一部取得できなかった場合は取得失敗件数を表示します。
-- 結果はメモリ上に保持し、Bot再起動で消えます。必要なExcelは保存してください。
-- 更新時は `pip install -r requirements.txt` で依存関係を更新してBotを再起動してください。
-
-このリポジトリでは、2つの独立したDiscord botを同時に運用します（discord.py / Python製）。
-各botはそれぞれ専用のディレクトリに分かれており、内部もモジュールごとに分割されています。
-
-| bot | ディレクトリ | 役割 |
-|---|---|---|
-| 一時ステージ作成bot | `stage_bot/` | ボイスチャンネルへの参加をトリガーに一時的なステージを自動作成し、パスワード/チケット/プリセットなど豊富な運用機能を提供する |
-| 個人チャンネル管理bot | `channel_manager/` | オンボーディング（規約同意→参加区分→学年選択）を経て、メンバーごとの個人チャンネルを自動作成・管理する |
-
-2つのbotは別プロセス・別トークンで動作し、互いに依存しません。同じサーバーで併用することも、
-どちらか一方だけを起動することも可能です。
+---
 
 ## ディレクトリ構成
 
-```
+```text
 CCM/
-├── requirements.txt        # 依存パッケージ（両bot共通、1つの環境にまとめてインストール）
+├── AGENTS.md                         # 開発・修正時の確認事項
+├── README.md
+├── requirements.txt                  # 実行時依存（discord.py / python-dotenv / openpyxl）
+├── requirements-dev.txt              # 開発・テスト依存（pytest / pytest-asyncio）
+├── .github/workflows/tests.yml       # Linux CI（Python 3.11 / 3.13）
+├── deploy/systemd/
+│   ├── ccm-bot.service               # 個人チャンネル管理Bot用 systemd ユーザーサービス
+│   ├── ccm-stage-bot.service         # ステージBot用 systemd ユーザーサービス
+│   └── ccm-update.service            # 両Bot更新用 oneshot サービス
+├── scripts/
+│   └── update.sh                     # Raspberry Pi 更新スクリプト（リポジトリ外へコピーして使用）
 ├── stage_bot/
-│   ├── bot.py               # エントリーポイント（stage_bot/ディレクトリ内から実行）
-│   ├── bot_core.py          # トークン読み込み・Intents・ロギング・エラー通知
-│   ├── storage.py           # guild_config / temp_channels / presets のJSON永続化、テンプレート定数
-│   ├── utils.py             # 補助関数
-│   ├── views.py             # ボタン・モーダルなどUIコンポーネント（コントロールパネル本体）
-│   ├── commands.py          # スラッシュコマンド定義
-│   ├── events.py            # イベントハンドラ（on_ready・エラー捕捉など）
-│   ├── .env.example         # 環境変数のサンプル
-│   └── data/                # 実行時に自動生成される設定・状態・エラーログの保存先
+│   ├── bot.py                        # エントリーポイント（stage_bot/ 内から実行）
+│   ├── bot_core.py                   # 環境変数・Intents・ロギング・所有者DM通知
+│   ├── storage.py                    # guild_config / temp_channels / presets のatomic JSON永続化
+│   ├── operations.py                 # ステージ削除・公開切替・ブロック判定・参加権限補正
+│   ├── stage_context.py              # UI対象ステージ固定・作成者/サブ管理者認可・共通エラー捕捉
+│   ├── utils.py                      # ログ生成・英数字チケット生成・URL検証/プラットフォーム判別
+│   ├── views.py                      # コントロールパネル・簡易パネル・招待/配信告知/リアクションUI
+│   ├── commands.py                   # スラッシュコマンド定義
+│   ├── events.py                     # VC参加トリガー・入室確認後スピーカー招待・コマンド同期リトライ
+│   ├── .env.example
+│   └── data/                         # 実行時に自動生成（Git管理外）
 │       ├── guild_config.json
 │       ├── temp_channels.json
 │       ├── presets.json
 │       └── bot_errors.log
-└── channel_manager/
-    ├── bot.py               # エントリーポイント（channel_manager/ディレクトリ内から実行）
-    ├── bot_core.py          # トークン読み込み・Intents・ロギング・管理者への通知
-    ├── storage.py           # channel_data / hidden_channels / kept_channels のJSON永続化、学年カテゴリなどの定数
-    ├── utils.py              # 補助関数
-    ├── views.py              # ボタン・モーダルなどUIコンポーネント（オンボーディング・確認画面）
-    ├── commands.py           # スラッシュコマンド定義
-    ├── events.py             # イベントハンドラ（オンボーディング・自動削除タスクなど）
-    ├── .env.example          # 環境変数のサンプル
-    ├── channel_data.json     # メンバー↔チャンネルの紐付け（実行時に自動生成）
-    ├── hidden_channels.json  # 非表示化済みチャンネルの保持期限管理（実行時に自動生成）
-    ├── kept_channels.json    # /leave「そのまま残す」で公開アーカイブ化したチャンネル記録（実行時に自動生成）
-    └── bot_errors.log        # エラーログ（実行時に自動生成）
+├── channel_manager/
+│   ├── bot.py                        # エントリーポイント（channel_manager/ 内から実行）
+│   ├── bot_core.py                   # 環境変数・Intents・ロギング・管理者DM通知
+│   ├── storage.py                    # channel_data / hidden_channels / kept_channels / invite_requests の永続化
+│   ├── onboarding.py                 # 入室完了案内・ようこそチャンネル自動削除
+│   ├── invitations.py                # 審査付き招待の状態機械・単回POST API
+│   ├── timeline.py                   # TL収集・カテゴリ境界・閲覧権限判定・カード生成
+│   ├── timeline_commands.py          # /tl_* /diary_gacha /reaction_search と定期配信タスク
+│   ├── timeline_settings.json        # TL・ガチャ設定
+│   ├── omikuji.py                    # おみくじ候補収集・Excel生成（数式インジェクション対策済）
+│   ├── omikuji_commands.py           # /omikuji_export コマンド
+│   ├── updater.py                    # systemd ccm-update.service 起動委譲
+│   ├── utils.py                      # 個人チャンネル作成/復元/非表示・📌チャンネル一覧更新
+│   ├── views.py                      # オンボーディング・招待審査・退出・リセット・自己削除UI
+│   ├── commands.py                   # スラッシュコマンド定義
+│   ├── events.py                     # 参加/退出イベント・一覧自動更新・30日自動削除・コマンド同期リトライ
+│   ├── .env.example
+│   ├── channel_data.json             # メンバー↔チャンネル紐付け（実行時生成・Git管理外）
+│   ├── hidden_channels.json          # 非表示チャンネル保持期限（実行時生成・Git管理外）
+│   ├── kept_channels.json            # /leave「そのまま残す」公開アーカイブ記録（実行時生成・Git管理外）
+│   ├── invite_requests.json          # 招待審査・発行記録（実行時生成・Git管理外）
+│   ├── bot_errors.log                # エラーログ（実行時生成・Git管理外）
+│   └── data/
+│       └── timeline_state.json       # TL配信状態・再紹介除外履歴（実行時生成・Git管理外）
+└── tests/                            # pytest 回帰・セキュリティテスト一式（本番Discord非接続）
 ```
 
-各botの`bot.py`は、同じディレクトリ内の`bot_core` / `storage` / `utils` / `views` / `events` / `commands`
-をトップレベルモジュールとしてimportする作りになっているため、**必ずそのディレクトリ内から実行してください**
-（詳細は後述の「4. bot起動」を参照）。
+> 各Botの `bot.py` は同一ディレクトリ内のモジュールをトップレベルimportします。手動起動時は必ず各ディレクトリへ `cd` してから実行してください。
 
-## 仕組み
-
-### ステージbot（`stage_bot/`）
-
-1. サーバー管理者が `/stage-setup` コマンドで「作成用」ボイスチャンネルを指定する（サーバー管理権限が必要）
-2. メンバーがそのボイスチャンネルに参加する
-3. botが一時的なステージチャンネルを作成し、そのメンバーを移動してスピーカー招待を送信する
-4. 作成者はチャット欄の「コントロールパネルを開く」ボタン、または `/stage-panel` から各種設定を行える
-5. ステージチャンネルの参加者が0人になったら、botが自動的にチャンネルを削除する（希望すればログをDMでダウンロード可能）
-
-`member` / `ex_member` にのみ一時ステージの閲覧・接続・配信・チャット送信・履歴閲覧・発言リクエストを許可します（`@everyone` には閲覧・接続を許可せず、オンボーディング未完了者には表示しません）。
-サーバー全体のロール設定は変更しません。音声参加者は通常のステージと同じく、挙手して
-モデレーターにスピーカーへ招待してもらってください（作成者にはBotが自動で招待を送信）。
-非公開ステージの閲覧・接続や個別ブロックは従来どおりです。
-更新後のステージBot起動時には、管理記録にある利用中の既存ステージにもこの参加権限を補正します。
-作成者へのスピーカー招待は、移動先のステージへの入室確認後に行います（確認待ちは最大10秒）。
-招待の承認が表示された場合は承認してください。自動移動・ステージ開始・スピーカー設定に失敗した場合は、
-ステージのチャットに案内し、Botのエラーログにも原因を記録します。
-
-再起動した場合も `stage_bot/data/temp_channels.json` に作成済みチャンネルが記録されているため、
-起動時に空の一時チャンネルがあれば自動でクリーンアップされます。
-
-コントロールパネルから使える主な機能：
-
-- 名前・トピック・人数制限の変更、公開/非公開の切り替え
-- パスワードを設定して「招待パネル」を任意のテキストチャンネルへ送信（参加者はボタンからパスワード入力で入室）
-- チケット招待：1回限りの使い捨てコードを発行し、相手は `/stage-ticket` で入室
-- ブロック＆キック：メンバーを退出させ、再入室を禁止
-- マイ・プリセット：ステージ名/トピック/人数制限のセットを保存・適用（ユーザーごとに複数保存可）
-- サブ管理者（共同ホスト）指名：指名された相手もコントロールパネルを操作可能に（ステージ終了・サブ管理者変更は作成者およびサーバー管理者のみ）
-- 簡易パネル：ボタンを4つに絞ったモバイル向けシンプルモードへの切り替え
-- 配信告知：YouTube/TwitchなどのURLをEmbedカードで告知（実行者が閲覧・送信できるチャンネルのみ送信可）
-- リアクションピッカー：`/stage-reaction` からステージのチャットへ絵文字を送信
-
-管理向けには、`/stage-botstatus`（稼働状況確認：サーバー管理権限が必要）と `/stage-recent-errors`（直近のエラーログ確認：Bot所有者専用）が
-用意されています。エラー発生時はBotアプリケーションの所有者
-（Discord Developer Portal上のオーナー）へ自動でDM通知されます。
-
-### 個人チャンネル管理bot（`channel_manager/`）
-
-1. 新規メンバーが「規約とデータの取り扱いに同意」→「参加区分（在学生・既卒生／外部参加）」→
-  「学年選択」の3ステップを経てオンボーディングする
-2. 学年・区分ごとのカテゴリ（`GRADE_CATEGORIES` で定義）内に、本人専用のテキストチャンネルが
-  自動作成される
-3. 各カテゴリには一覧channel（`📌チャンネル一覧`）が自動生成・自動更新され、カテゴリが
-  Discordの上限（49チャンネル）に近づくと `-2`, `-3`... の形で自動的に細分化される
-4. 一度離脱したメンバーが再参加した場合は、既存チャンネル（非表示中・公開アーカイブ中を含む）の権限を自動復元して再利用する
-5. 管理者向けに、既存メンバーの一括紐付け・手動紐付け・紐付け状況確認・全体リセットに加えて、
-  データ監査（`/audit_data`）・ゴースト権限のクリーンアップ（`/cleanup_ghost_permissions`）・
-  稼働状況確認（`/botstatus`）・直近エラーログ確認（`/recent_errors`）などの運用コマンドを備える
-
-共有の `📌チャンネル一覧` には、一覧を閲覧できる全ロール・メンバーが閲覧可能なチャンネルだけを掲載します。
-個人・ロール単位の閲覧制限があるチャンネルや非表示チャンネルは、名前・リンク・所有者名・件数から除外します。
-閲覧制限の有無は実際の権限で判定するため、チャット送信の禁止だけでは除外しません。
-起動時とチャンネル権限・一覧の閲覧権限・ロール権限・メンバーのロール変更時に既存の一覧を更新し、
-古いBot投稿も置き換えます。手動で再生成する場合は管理者が `/update_index` を実行してください。
-
-コマンドエラーやイベント処理中の例外は自動でログ（`bot_errors.log`）に記録され、管理者
-（`ADMIN_ID`）へDMで通知されます。Bot自体の起動時にも管理者へ通知が届くため、クラッシュ→再起動を
-繰り返している場合に気づきやすくなっています。
+---
 
 ## セットアップ手順
 
-### 1. Discord Developer Portalでアプリを作成
+### 1. Discord Developer Portal で2つのアプリを作成
 
-**ステージbotと個人チャンネル管理botは別々のアプリケーション（別トークン）として作成してください。**
-1つのbotアカウントを2プロセスで共有すると、スラッシュコマンドの競合や意図しない動作の原因になります。
+**必ず別々のアプリケーション（別トークン）として作成してください。** 1つのBotアカウントを2プロセスで共有するとスラッシュコマンドが競合します。
 
-それぞれについて以下を行います。
+1. [Discord Developer Portal](https://discord.com/developers/applications) で2つのアプリを作成し、各「Bot」タブでトークンを取得
+2. **Privileged Gateway Intents** を有効化：
+   - **ステージBot（`stage_bot/`）**: **MESSAGE CONTENT INTENT**（終了時のチャットログダウンロードで使用）
+   - **個人チャンネル管理Bot（`channel_manager/`）**: **SERVER MEMBERS INTENT** と **MESSAGE CONTENT INTENT**
+3. エラー通知先：
+   - ステージBotは Developer Portal 上の**アプリケーション所有者**へ自動DM
+   - 個人チャンネル管理Botは `.env` の `ADMIN_ID` へ自動DM
 
-1. https://discord.com/developers/applications にアクセスし「New Application」
-2. 左メニューの「Bot」からBotを作成し、「Reset Token」でトークンを取得
-   - ステージbotは終了時のチャットログダウンロード機能で `intents.message_content` を使用するため、
-     Developer Portalの「Bot」設定で **MESSAGE CONTENT INTENT** を有効化してください
-   - 個人チャンネル管理botは `intents.members` と `intents.message_content` を使用するため、
-     Developer Portalの「Bot」設定で **SERVER MEMBERS INTENT** と **MESSAGE CONTENT INTENT**
-     を有効化してください
-   - ステージbotはエラー通知先を固定の管理者IDではなく、アプリケーションの**所有者（オーナー）**
-     から自動取得します。Developer Portal上でアプリの所有者になっているアカウントに通知DMが届きます。
+### 2. サーバーへ招待（最小権限）
 
-### 2. botをサーバーに招待
+「OAuth2 > URL Generator」で `bot` と `applications.commands` を選択し、以下の権限で招待します。
 
-それぞれのbotについて「OAuth2 > URL Generator」で以下を選択してURLを生成し、自分のサーバーに招待してください。
+#### ステージBot（`stage_bot/`）
+- View Channels（チャンネルを見る）
+- Manage Channels（チャンネルの管理）
+- Manage Roles（ロールの管理 ※一時ステージの権限上書きに使用）
+- Send Messages（メッセージを送信）
+- Embed Links（埋め込みリンク）
+- Read Message History（メッセージ履歴を読む）
+- Connect（接続）
+- Video / Stream（WEBカメラ・画面共有）
+- Move Members（メンバーを移動）
+- Mute Members（メンバーをミュート ※スピーカー設定に使用）
+- Request to Speak（発言をリクエスト）
 
-#### ステージbot（`stage_bot/`）
+Permissions Integer: **`4585508368`**
 
-- **SCOPES**: `bot`, `applications.commands`
-- **BOT PERMISSIONS**:
-  - View Channels（チャンネルを見る）
-  - Manage Channels（チャンネルの管理）
-  - Manage Roles（ロールの管理 ※一時ステージのチャンネル権限上書きに使用）
-  - Send Messages（メッセージを送信）
-  - Embed Links（埋め込みリンク）
-  - Read Message History（メッセージ履歴を読む）
-  - Connect（接続）
-  - Video / Stream（WEBカメラ・画面共有）
-  - Move Members（メンバーを移動）
-  - Mute Members（メンバーをミュート ※スピーカー設定に使用）
-  - Request to Speak（発言をリクエスト）
+> ステージチャンネルの作成には、対象Discordサーバーで **コミュニティ機能** が有効である必要があります。
 
-  権限を手動入力する場合は、Permissions Integer に `4585508368` を指定しても同じ権限になります。
+#### 個人チャンネル管理Bot（`channel_manager/`）
+- Create Instant Invite（招待を作成 ※`/invite` に使用）
+- Kick Members（メンバーをキック ※`/leave` に使用）
+- View Channels（チャンネルを見る）
+- Manage Channels（チャンネルの管理）
+- Manage Roles（ロールの管理）
+- Send Messages（メッセージを送信）
+- Embed Links（埋め込みリンク）
+- Manage Messages（メッセージの管理）
+- Read Message History（メッセージ履歴を読む）
+- （任意）Mention Everyone（`@everyone` メンション ※`/tl_notify mode:once` を使う場合のみ）
 
-#### 個人チャンネル管理bot（`channel_manager/`）
+Permissions Integer: **`268528659`**（Mention Everyone を含める場合は **`268659731`**）
 
-- **SCOPES**: `bot`, `applications.commands`
-- **BOT PERMISSIONS**:
-  - Create Instant Invite（招待を作成）
-  - Kick Members（メンバーをキック ※`/leave` 退出処理に使用）
-  - View Channels（チャンネルを見る）
-  - Manage Channels（チャンネルの管理）
-  - Manage Roles（ロールの管理）
-  - Send Messages（メッセージを送信）
-  - Embed Links（埋め込みリンク）
-  - Manage Messages（メッセージの管理）
-  - Read Message History（メッセージ履歴を読む）
+### 3. 環境構築と `.env` 設定
 
-### 3. ローカル環境の準備
-
-依存パッケージはリポジトリ直下の `requirements.txt` にまとまっているので、1つの環境にまとめて
-インストールできます。`.env` は**各botのディレクトリの中に別々に**用意します。
+Python 3.10 以上を使用します。依存パッケージはリポジトリ直下の `requirements.txt` に統一されています。
 
 ```bash
 git clone https://github.com/MonoV0/CCM.git
 cd CCM
-pip install -r requirements.txt
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
 
-# ステージbot用
 cp stage_bot/.env.example stage_bot/.env
-
-# 個人チャンネル管理bot用
 cp channel_manager/.env.example channel_manager/.env
+chmod 600 stage_bot/.env channel_manager/.env
 ```
-
-それぞれの `.env` を開き、次の内容を設定してください。
 
 ```env
 # stage_bot/.env
-DISCORD_TOKEN=ここにステージbotのトークン
+DISCORD_TOKEN=ステージBotのトークン
 ```
 
 ```env
 # channel_manager/.env
-CHANNEL_MANAGER_TOKEN=ここに個人チャンネル管理botのトークン
+CHANNEL_MANAGER_TOKEN=個人チャンネル管理Botのトークン
 ADMIN_ID=管理者のDiscordユーザーID（数字）
 ```
 
-Python 3.10 以上を推奨します。
+### 4. 起動方法
 
-### 4. bot起動
-
-各botの`bot.py`は同ディレクトリ内のモジュールをトップレベルでimportするため、**それぞれのディレクトリに
-`cd`してから起動してください**（リポジトリ直下から`python stage_bot/bot.py`のように実行すると
-モジュールが見つからずエラーになります）。
-
+#### ローカル手動起動
 ```bash
-# ターミナル1：ステージbot
+# ターミナル1（ステージBot）
 cd stage_bot
-python bot.py
+../.venv/bin/python bot.py
 
-# ターミナル2：個人チャンネル管理bot
+# ターミナル2（個人チャンネル管理Bot）
 cd channel_manager
-python bot.py
+../.venv/bin/python bot.py
 ```
 
-常時稼働させる場合は、`systemd` や `pm2`、Railway / Oracle Cloud などのホスティング上で
-2つの別プロセス（別サービス、作業ディレクトリもそれぞれ`stage_bot/`・`channel_manager/`）として
-登録することをおすすめします。
+#### Raspberry Pi 常時稼働（systemd ユーザーサービス ＋ `/update`）
 
-### 5. Discord上での設定
+2つのBotを独立した systemd ユーザーサービス（`ccm-bot.service` / `ccm-stage-bot.service`）として動かし、更新は別cgroupの `ccm-update.service` に委譲します。
 
-#### ステージbot
-
-サーバーに `/stage-setup` コマンドを実行し、トリガーにしたいボイスチャンネルを選択します（実行にはサーバー管理権限が必要です）。
-
-```
-/stage-setup trigger:#作成用ボイスチャンネル category:#イベント（任意）
-```
-
-#### 個人チャンネル管理bot
-
-初回セットアップ時、既存メンバーがいる場合は `/sync_channels`（管理者用）で一括紐付けを行います。
-個別に紐付けが必要な場合は `/link_channel`、状況確認には `/check_channel` を使用してください。
-セットアップ後の整合性チェックには `/audit_data`、退出済みメンバーの権限が残っている場合の
-クリーンアップには `/cleanup_ghost_permissions`（まず`dry_run:True`で確認してから実行）が使えます。
-
-## 使い方
-
-### ステージbot（メンバー側）
-
-1. 「作成用」として設定されたボイスチャンネルに参加する
-2. 自動で `🎤・(あなたの名前) のステージ` という一時ステージチャンネルが作成され、移動する
-3. ステージが自動開始され、作成者は自動的にスピーカーに設定される
-   - うまく自動設定されない場合は、Discordの操作で「発言をリクエスト」→ 自分はチャンネルの
-     管理権限を持っているため、そのまま「スピーカーになる」を選択できます
-4. チャット欄の「コントロールパネルを開く」ボタン、または `/stage-panel` から名前変更・パスワード設定・
-   プリセット適用などの各種操作ができる
-5. 誰もいなくなると、そのステージチャンネルは自動的に削除される（ログのDMダウンロードを選択可能）
-
-その他、`/stage-reaction`（リアクションピッカー）、`/stage-join`（パスワード付きステージへの参加）、
-`/stage-ticket`（チケットコードでの入室）、`/stage-help`（機能・コマンド一覧）が利用できます。
-
-### 個人チャンネル管理bot（メンバー側）
-
-1. 案内に従って規約に同意し、参加区分・学年を選択する
-2. 学年・区分に応じたカテゴリ内に、自分専用のチャンネルが自動作成される
-3. 主なセルフサービスコマンド：
-   - `/help` — コマンド一覧を表示
-   - `/find` — 名前の一部から閲覧可能な他メンバーの個人チャンネルを検索
-   - `/rename` — 自分の個人チャンネル名を変更
-   - `/mydata` — 自分の登録状況を確認
-   - `/export_my_channel` — 自分のチャンネルの投稿内容をファイルで受け取る
-   - `/delete_my_data` — 在籍したまま自分のチャンネルと登録データを削除
-   - `/leave` — サーバー退出前にチャンネルの扱い（削除／非表示／公開アーカイブとしてそのまま残す）を選択
-   - `/privacy` — データの取り扱いについての説明を再表示
-   - `/invite` — 相手の名前・人物や関係性を入力して招待を申請
-   - `/invite_status` — 自分の申請状態・承認済みリンクを確認
-
-## カスタマイズ
-
-### ステージbot
-
-- `stage_bot/storage.py` 内の `DEFAULT_NAME_TEMPLATE` / `DEFAULT_TOPIC_TEMPLATE` を編集すると、
-  作成されるチャンネル名・ステージトピックの文言を変更できます（`{username}` が
-  参加したメンバーの表示名に置き換わります）。
-- サーバーごとに作成先カテゴリを変えたい場合は `/stage-setup` の `category` 引数で指定してください。
-
-### 個人チャンネル管理bot
-
-- `channel_manager/storage.py` 内の `GRADE_CATEGORIES` を編集すると、学年・区分ごとのカテゴリ名を
-  変更・追加できます。
-- 同ファイルの `HIDDEN_RETENTION_DAYS` で、`/leave` の「非表示にする」選択後や自主退出・キック時に
-  チャンネルを自動削除するまでの保持日数を調整できます（デフォルト30日）。
-- 同ファイルの `MAX_CHANNELS_PER_CATEGORY` でカテゴリ自動細分化の閾値を調整できます
-  （Discordの1カテゴリあたりの上限は50のため、デフォルトは49）。
-- 同ファイルの `RULES_TEXT` を編集すると、オンボーディング時の規約文言を変更できます。
-
-## 注意点
-
-- ステージチャンネルの作成・削除、個人チャンネルの作成・管理には、それぞれのbotに
-  「チャンネルの管理」権限が必要です。
-- ステージbot：1つの作成用チャンネルに同時に複数人が参加すると、参加した人数分のステージ
-  チャンネルが作成されます（1人1チャンネル方式）。複数人で1つのステージを共有したい場合は、
-  作成されたステージチャンネルへ各自で参加してもらう運用にしてください。
-- 個人チャンネル管理bot：`/reset`（管理者用）はメンバーのロールと個人チャンネルを一括で
-  リセットする破壊的操作です。実行時は対象メンバーに事前・事後でDM通知が送られます。
-- 個人チャンネル管理bot：`/cleanup_ghost_permissions` は退出済みメンバーなどの残留権限を削除する
-  操作です。必ず `dry_run:True`（デフォルト）で対象を確認してから `dry_run:False` で実行してください。
-- 2つのbotは別プロセス・別トークンで動作するため、片方を再起動・停止してももう片方には
-  影響しません。障害切り分けの際は、それぞれの`bot_errors.log`（`stage_bot/data/` と
-  `channel_manager/`直下）やスラッシュコマンド（`/stage-recent-errors` / `/recent_errors`）で
-  個別に確認してください。
-
-## 開発時の検証
-
-```bash
-python -m pip install -r requirements-dev.txt
-python -m pytest -q tests
-```
-
-回帰テストは一時フォルダとDiscord APIのモックを使用し、本番のBotや保存データには接続しません。
-コードの確認箇所は `AGENTS.md` にまとめています。ステージの共通操作は `operations.py`、
-UIの操作対象と権限確認は `stage_context.py` に分離しています。
-
-## 審査付きの招待（`/invite`）
-
-1. `/invite` で **相手の名前** と **人物・申請者との関係**を入力します。両方必須です。
-   User ID、開発者モード、アプリ追加、外部認証は不要です。表示名でも申請できます。
-2. `ADMIN_ID` の管理者へ、申請者・相手の名前・人物説明・申請IDを記載したDMが届きます。
-   管理者が **承認／却下**します。審査期限は7日で、未承認の招待は発行しません。
-3. 承認後に **1回限り・24時間有効**のDiscord招待を発行し、申請者へそのまま転送できるメッセージをDMします。
-   この転送メッセージには、人物説明などの審査情報は含めません。
-4. 申請者が相手へメッセージを転送し、相手が参加します。
-   規約同意・参加区分・学年・ロール付与・個人チャンネル作成は従来のオンボーディングを使います。
-
-申請者がDMを受け取れない場合、`/invite_status` で直近3件、
-`/invite_status request_id:<申請ID>` で特定の申請の状態と同じ招待リンクを確認できます。
-当該サーバーの申請者と `ADMIN_ID` のみ閲覧でき、リンク取得では再発行しません。
-
-### 安全性・運用
-
-- 管理者IDと審査メッセージIDを照合し、二重承認・却下後の承認を拒否します。
-- 名前は申請内容であり本人確認情報ではありません。**リンクを持つ第三者の利用は防げません**。
-  招待は申請した相手にだけ渡してください。本人限定招待や相手本人への自動DMは行いません。
-- 同じ申請者から同じ名前への有効な申請は重複防止しますが、名前による人物同定はできません。
-- `invite_requests.json` に説明・審査者・判断日時・状態・発行コードを保存します。
-  Gitへコミットせず、Botユーザーだけが読める永続ストレージでバックアップしてください。
-- flock（Linux/macOS）とatomic replace・fsyncで状態を保存し、発行前に `issuing` とします。
-  起動時に審査待ちのボタンを復元します。JSON破損時には空データに戻さず停止します。
-- 招待発行POSTは自動再試行しません。タイムアウト・保存失敗・APIエラー時はリンクを配布せず停止します。
-  コード判明済みの場合は削除を試みます。`issuing` / `failed` は再起動しても再発行しません。
-- 発行結果不明時は、管理者がBotを停止し、JSONのcode・Discordの招待一覧・監査ログの申請IDを照合します。
-  可能性のある招待を失効させたことを確認してから、記録を削除せず `state` を `cancelled` に変更します。
-  再起動後に新しく申請・審査してください。`pending` / `ready` に手動で戻してはいけません。
-- `ready` は発行済みの意味です。使用済みかはDiscordが制御し、使用済みリンクの再取得でも再参加はできません。
-- 新しい環境変数はありません。既存の `CHANNEL_MANAGER_TOKEN` / `ADMIN_ID` と
-  **Create Instant Invite（招待を作成）**権限を使います。招待先は作成権限のある最初のテキストチャンネルです。
-  今回の招待方式にはManage Guildは不要ですが、既存のチャンネル・ロール管理権限は維持してください。
-
-### 旧方式からの移行
-
-User ID指定方式の未処理申請は `/invite` から再申請してください。
-古い審査ボタンで一般招待を発行することはありません。旧方式で発行済みの招待と記録は変更せず、
-`/invite_status` でも従来の本人限定という説明を維持します。
-発行中・発行失敗の記録は上記の調査手順に従ってください。
-
-### 手動確認
-
-1. フォームが名前と人物・関係性の2項目だけで、空白のみは拒否されることを確認。
-2. 管理者DMで説明を確認し、承認前・却下後には招待が発行されないことを確認。
-3. 審査待ちでBotを再起動し、元のボタンで承認。連打しても発行が1回だけであることを確認。
-4. 申請者へ転送用メッセージが届き、人物説明が含まれないことを確認。
-5. 申請者がDM拒否の場合、`/invite_status` で同じリンクを取得でき、別ユーザーには見えないことを確認。
-6. 相手へ転送して参加し、既存オンボーディング・個人チャンネル作成・ロール付与を確認。
-7. 1回の使用または24時間経過で無効になること、通信障害・保存失敗で再発行されないことを確認。
-
-自動テストは `python -m pytest -q tests`。本番Discordには接続しません。
-
-## Raspberry Piでの更新（シェル／管理者専用 `/update`）
-
-`AGENTS.md` の構成に合わせ、**独立した2つのBotを別々のsystemdユーザーサービス**として動かします。
-
-| Bot | サービス | 作業ディレクトリ・設定 |
-| --- | --- | --- |
-| 個人チャンネル管理Bot | `ccm-bot.service` | `channel_manager/`、同ディレクトリの `.env` |
-| ステージBot | `ccm-stage-bot.service` | `stage_bot/`、同ディレクトリの `.env` |
-
-更新処理は別の `ccm-update.service` が担当し、**両方を停止 → mainを1回pull → 両方を起動**します。
-それぞれの `bot.py`、トークン、JSON保存先、モジュール構成は独立したままです。
-`/update` は `channel_manager/.env` の **`ADMIN_ID` 本人だけ**が実行できます。
-Discordの管理者ロールを持っていても、IDが一致しなければ実行できません。
-Discordの `/update` は個人チャンネル管理Botに登録し、**2つのBotをまとめて更新**します。
-
-### 初回設定
-
-Raspberry Pi OS（systemdあり）で、Botを動かす一般ユーザーとしてSSHログインしてください。
-以下は **既存のリポジトリが `~/CCM` にある場合**です。別の場所にある場合は、作業用のコピーを増やさず、
-下記の `cd` と3つの `.service` 内の `%h/CCM` を実際の配置先に変更してください。
-`%h` はそのユーザーのホームディレクトリです。
-
-最初の一度だけ、現在動いている両方のBotを、それぞれ元の起動方法で停止します
-（ターミナル起動なら `Ctrl+C`、既存サービスならそのサービスを停止し、自動起動も解除）。
-**同じBotを二重に起動しないでください。** 既存の `.env` とJSONデータは移動・削除しません。
-この機能を含むPRをmainにマージした後、次を実行します。
+前提ツール：`git` / `python3-venv` / `flock`（util-linux）/ `timeout`（coreutils）  
+既存リポジトリが `~/CCM` 以外にある場合は、各 `.service` 内の `%h/CCM` を実パスに合わせてください。
 
 ```bash
 cd ~/CCM
 git switch main
 git pull --ff-only origin main
 
-# 初回のみ。既存.venvがある場合はその環境を使う
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-
 mkdir -p ~/.config/systemd/user ~/.local/lib/ccm
 cp deploy/systemd/ccm-bot.service deploy/systemd/ccm-stage-bot.service deploy/systemd/ccm-update.service ~/.config/systemd/user/
 install -m 700 scripts/update.sh ~/.local/lib/ccm/update.sh
-chmod 600 channel_manager/.env stage_bot/.env
 
 systemctl --user daemon-reload
 systemctl --user enable --now ccm-bot.service ccm-stage-bot.service
-# ログアウト後・Raspberry Pi再起動後もBotを動かすための初回設定
+# ログアウト後・再起動後も常駐させるための初回設定
 sudo loginctl enable-linger "$USER"
 ```
 
-`git`、`python3-venv`、`flock`（util-linux）、`timeout`（coreutils）が必要です。
-Python 3.10以上を使用してください。既存の個人チャンネル管理用 `CHANNEL_MANAGER_TOKEN` / `ADMIN_ID` と、ステージ用 `DISCORD_TOKEN` をそのまま使い、
-新しい環境変数は不要です。Botにsudo権限を与えたり、Discordから任意のコマンドを渡したりしません。
+##### 更新の実行
+- シェルから更新：`systemctl --user start ccm-update.service`
+- Discordから更新：`ADMIN_ID` 本人が `/update` を実行（60秒クールダウン＋排他ロックで多重起動防止）
 
-前版の1Bot用systemd設定を導入済みの場合も、3つのサービス定義と更新スクリプトを再コピーし、
-`daemon-reload` を実行してください。その後、既存のステージBotを元の起動方法で停止してから
-`ccm-stage-bot.service` を有効化します。ステージ用サービス未登録なら、更新は両Botを停止する前に拒否します。
+更新スクリプト（`~/.local/lib/ccm/update.sh`）の処理順：
+1. `main` ブランチ・追跡ファイルの未変更・`.venv`・両Botユニットの存在を確認し、排他ロック取得
+2. **Bot停止前に** `git fetch origin main` と `git merge-base --is-ancestor HEAD FETCH_HEAD` で到達性・fast-forward可否を検証（通信障害や履歴乖離で不要な停止を起こさない）
+3. 両Bot停止 → `git pull --ff-only origin main` → `pip install -r requirements.txt` → `pip check`
+4. 両Bot起動 → 5秒後にそれぞれの `is-active` を個別確認（pull/依存更新失敗時も `trap` で現行チェックアウトから両Bot再起動を試行）
 
-### 普段の更新用シェルコマンド
+> `scripts/update.sh` や `deploy/systemd/*.service` 自体が更新された場合は、上記 `cp` / `install` と `systemctl --user daemon-reload` を再実行してください。
 
-```bash
-systemctl --user start ccm-update.service
-```
-
-このコマンドは更新終了まで待ちます。更新サービスが以下を順番に実行します。
-
-1. mainブランチ・追跡ファイルに未保存の変更がないこと・仮想環境を確認し、排他ロックを取得。
-2. `ccm-bot.service` と `ccm-stage-bot.service` を停止し、両方の停止完了を待つ。
-3. `git pull --ff-only origin main`、依存パッケージのインストール・整合性確認。
-4. 両サービスを起動し、5秒後に**それぞれ**の稼働状態を確認。片方だけ稼働している場合も失敗とする。
-
-両Botサービスとは別の更新サービスが処理するので、Bot停止に巻き込まれません。
-更新スクリプトはリポジトリ外にコピーして実行するため、pullによる自身の書き換えの影響も受けません。
-今後スクリプトやサービス定義自体が変更された場合は、初回設定のコピーと `daemon-reload` を再実行してください。
-
-### Discordから更新
-
-サーバー内で `ADMIN_ID` 本人が `/update` を実行します。
-Botは本人だけに受付前の案内を返し、固定の `ccm-update.service` を起動します。
-60秒のクールダウンとsystemd・ファイルロックで重複更新を防ぎます。
-各Botの起動DMは再起動を示しますが、更新失敗後の再起動でも届きます。更新の成否は更新ログで確認してください。
-受付メッセージだけでは更新成功を意味しません。
-スラッシュコマンドは起動時に同期されるため、初回導入は上記シェル手順が必要です。
-
-### 状態・失敗時の確認
-
+##### 状態・ログ確認
 ```bash
 systemctl --user status ccm-bot.service ccm-stage-bot.service ccm-update.service
 journalctl --user -u ccm-update.service -n 100 --no-pager
 journalctl --user -u ccm-bot.service -u ccm-stage-bot.service -n 100 --no-pager
 ```
 
-更新サービスはoneshotなので、正常終了後はinactiveでも正常です。終了コードとログを確認してください。
-BotがDiscordへ接続・コマンド同期できたかは、起動DMとBotログで確認します。
+### 5. Discord 上での初回設定
 
-ローカル変更や別ブランチの場合は停止前に拒否し、`git reset --hard` 等で変更を破棄しません。
-pullや依存更新に失敗した場合も現在のチェックアウトから両Botの起動を試み、更新処理は失敗として記録します。
-コードや依存環境の自動ロールバックは行わないので、起動に失敗した場合はログを確認して修復してください。
-`.env`、JSON、個人チャンネルの記録は削除しません。導入前に既存データをバックアップしてください。
+- **ステージBot**: 管理者が `/stage-setup trigger:#作成用ボイスチャンネル category:#イベント（任意）` を実行
+- **個人チャンネル管理Bot**: 既存メンバーがいる場合は管理者が `/sync_channels`（個別は `/link_channel`）を実行し、`/audit_data` で整合確認
+- **TL機能を使う場合**: `channel_manager/timeline_settings.json` の `audience_role_names` を確認し、管理者が `/tl_setup` → 必要に応じ `/tl_boundary`・`/tl_interval`・`/tl_notify` を実行
 
-手動確認：非管理者で拒否されること、管理者で更新されること、連打して二重起動しないこと、
-ネットワーク切断時に失敗ログが残り再起動を試みること、更新後に `/invite`・既存チャンネルとステージの作成・操作が使えることを確認します。
+---
 
-systemd参考：[サービス](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)、
-[ログアウト後の継続実行](https://www.freedesktop.org/software/systemd/man/252/loginctl.html)。
+## 機能・コマンド一覧
 
-## TL・日報ガチャ・リアクション検索
+### ステージBot（`stage_bot/`）
 
-`/tl_setup` で専用カテゴリとTLを作り、最近の投稿がある各カテゴリから1件ずつランダムに紹介します。
-AIや外部の要約APIは使用しません。APIキー・モデル設定は不要です。
+#### 仕組みと権限設計
+- 作成用VCへ参加すると `🎤・{username} のステージ` を自動作成し、移動→ステージ開始→入室確認（最大10秒待ち）後にスピーカー招待を送信します。
+- 作成中にVCから退出していた場合は、空ステージを放置せず即座に削除します。連続入退出による重複作成もユーザー単位ロックで防止します。
+- **公開範囲**: `@everyone` には閲覧・接続を許可せず、`member` / `ex_member` ロールに閲覧・接続・配信・チャット送信・履歴閲覧・発言リクエストを許可します（オンボーディング未完了者には表示しません）。非公開へ切り替えるとロールの閲覧・接続を外し、個別招待・パスワード・チケット認証済みユーザーのみ入室可能になります。
+- **作成者とサブ管理者の権限分離**: `creator_id` を永続化し、**ステージ終了**および**サブ管理者の追加/解除**は作成者とサーバー管理者に限定します。サブ管理者には非公開ステージへの閲覧・接続権限を付与しますが、Discord上の `manage_channels` は付与しません。
+- **代理投稿防止・URL検証**: 招待パネル送信・配信告知送信では、送信先チャンネルに対して実行者自身が閲覧・送信権限を持つことを検証し、送信後にセレクトメニューを無効化します。配信URLは `urlparse` で厳格検証し、ホスト名ベースでプラットフォームを判別します。
+- **認証保護**: パスワード入力・チケット認証にはユーザー単位の試行レート制限（60秒あたり5回）があります。使い捨てチケットは英数字8文字（均一エントロピー）で発行します。
+- 参加者が0人になると自動削除します（再起動時の空ステージ掃除と利用中ステージの権限補正も自動実行）。
 
-1. `channel_manager/timeline_settings.json` の `audience_role_names` を実際の閲覧ロール名に合わせます。
-2. Botを再起動し、サーバー管理権限を持つ人が `/tl_setup` を実行します。「タイムライン」カテゴリと読み取り専用の `tl` が作られます。
-3. `/tl_interval minutes:60 recent_hours:24` で1時間ごとの配信と、直近24時間の収集を設定できます。
-   `recent_hours` を省略すると対象期間を維持します。設定はサーバー別に保存され、再起動・`/tl_setup` 再実行後も維持します。
-4. `/tl_post` で即時配信、`/tl_stop` で停止、`/tl_setup` で再開できます。
+#### スラッシュコマンド
+| コマンド | 権限 | 内容 |
+| --- | --- | --- |
+| `/stage-panel` | 作成者 / サブ管理者 | 参加中の一時ステージのコントロールパネルを表示 |
+| `/stage-reaction` | 全員 | 参加中ステージのチャットへ送る絵文字ピッカーを表示（30秒クールダウン） |
+| `/stage-join` | 全員 | パスワード付き非公開ステージを選択して参加 |
+| `/stage-ticket` | 全員 | 1回限りのチケットコードを入力して参加 |
+| `/stage-help` | 全員 | 使い方・コマンド一覧を表示 |
+| `/stage-setup` | サーバー管理 | 作成用トリガーVC・作成先カテゴリを設定 |
+| `/stage-botstatus` | サーバー管理 | レイテンシ・稼働時間・稼働ステージ数・JSON整合性を読取専用で確認 |
+| `/stage-recent-errors` | Bot所有者専用 | 直近のエラーログ（1〜500行）を表示・添付 |
 
-**取得カテゴリの境界**: Discordの並び順でTLカテゴリより下のカテゴリだけを対象にします。
-TLカテゴリより上にあるカテゴリと、TLカテゴリ自身は、自動投稿・手動ガチャ・リアクション検索の対象外です。
-カテゴリの並び替えは次の取得・表示前確認から反映します。境界はカテゴリIDで保存・判定し、
-名前を変えても境界を維持します。境界より下に同名カテゴリがあっても、名前だけで誤って除外しません。
-サーバー管理権限を持つ人は `/tl_boundary` で現在の境界・その下のカテゴリ・取得可能なチャンネル数を確認できます。
-`/tl_boundary category:対象カテゴリ` で境界を指定できます。指定済みの境界はTLチャンネルを移動しても変わりません。
-新しく `/tl_setup` した場合はTLのカテゴリIDを保存します。以前の設定ではTLチャンネルのカテゴリを使い、
-それも不明な場合だけ設定名と一意に一致するカテゴリを探します。
-境界が見つからない・同名カテゴリが複数ある・保存済みカテゴリが削除された場合は、
-取得を中止して `/tl_boundary` による設定手順を返します。対象を自動的に全カテゴリへ広げることはありません。
-`source_mode: listed` で上側のカテゴリを指定しても対象にはなりません。
+---
 
-**全体通知**: 初期設定はOFFです。サーバー管理権限を持つ人が次のコマンドで変更できます。
+### 個人チャンネル管理Bot（`channel_manager/`）
 
-```text
-/tl_notify mode:once
-/tl_notify mode:off
+#### 1. オンボーディングと個人チャンネル
+- 新規参加時に「ようこそ」カテゴリへ本人専用の案内チャンネルを作成し、**規約同意 → 参加区分（在学生・既卒生／外部参加）→ 学年選択**を経て個人チャンネルを作成します（完了後3秒で案内チャンネルを自動削除）。Botアカウントの参加・退出は対象外です。
+- 学年・区分ごとのカテゴリ（`GRADE_CATEGORIES` と `日報_外部参加`）が49チャンネルに達すると `-2`, `-3`… を自動作成します。
+- 各カテゴリの先頭に共有の **`📌チャンネル一覧`** を自動維持します。一覧を閲覧できる全ロール・メンバーが閲覧可能なチャンネルのみ掲載し、個別・ロール単位の閲覧制限があるチャンネルや非表示チャンネルは名前・リンク・所有者名・件数から除外します（未キャッシュの個別権限がある場合は安全側で非掲載）。
+- `/find` でも非表示チャンネルおよび実行者に閲覧権限がないチャンネルを除外します。
+- 全プライベートカテゴリ・チャンネルの作成/復元/非表示時にBot自身（`guild.me`）の権限を明示設定するため、`Administrator` 権限なしで全機能が動作します。
+
+#### 2. 退出・非表示・公開アーカイブ（`/leave`）
+| 選択 / 経路 | 動作 |
+| --- | --- |
+| `/leave` → **削除してから退出** | チャンネル削除成功（または既に削除済み）後に管理記録（JSON）も消去してキック |
+| `/leave` → **非表示にして退出** | 管理者・Bot以外から非表示にし `hidden_channels.json` へ記録。`HIDDEN_RETENTION_DAYS`（初期30日）経過後に自動完全削除 |
+| `/leave` → **そのまま残す** | `kept_channels.json` へ公開アーカイブとして記録してからキック。`on_member_remove` で非表示化されず、一覧・TL掲載を維持し、`/cleanup_ghost_permissions` でも所有者権限を温存。再参加時は自動で通常チャンネルへ復帰 |
+| `/leave` を使わない退出・キック・BAN | `on_member_remove` で案内チャンネル（権限上書きで特定）を削除し、個人チャンネルを非表示化＋30日保持カウント開始 |
+
+> 個人チャンネルのお気に入り機能（`/setup_selfpanel`・⭐ブックマークカテゴリ）は Discord の500チャンネル上限対策のため廃止しました。
+
+#### 3. 審査付き招待（`/invite`）
+1. メンバーが `/invite`（60秒クールダウン）で **相手の名前** と **人物・関係性** を申請
+2. `ADMIN_ID` へDMで審査パネルが届く（審査期限7日・Bot再起動時もボタン復元）
+3. 承認時にのみ `ようこそ`・個人チャンネル・一覧・非表示チャンネルを除いた安定テキストチャンネルへ **1回限り・24時間有効** の招待を単回POSTで発行し、申請者へ転送用メッセージをDM（審査メモは含めない）
+4. DMを受け取れない場合は `/invite_status` で本人・管理者のみ同じリンクを確認可能（再発行しない）
+
+- 状態は `flock`（POSIX）＋atomic replace＋`fsync` で `invite_requests.json` に保存し、破損時は空データに戻さず停止します。
+- 発行POSTは自動再試行せず、通信タイムアウトや保存失敗時は `issuing` / `failed` のまま停止します。不明時はBot停止後に監査ログ・Discord招待一覧・JSONを照合し、失効確認後に `state` を `cancelled` へ変更してください。
+
+#### 4. TL・日報ガチャ・リアクション検索
+- `/tl_setup` で「タイムライン」カテゴリと読み取り専用 `tl` を作成し、最近の投稿がある対象カテゴリごとに1件ずつランダム紹介（外部AI不使用）。
+- **カテゴリ境界**: Discord並び順で境界カテゴリより下のみ対象（IDで固定管理し、境界不明・同名重複時は安全停止して `/tl_boundary` を案内）。
+- **閲覧権限チェック**: `shared_audience` により、TL閲覧可能な全ロール・メンバーが元チャンネルを閲覧＋履歴参照できる場合のみ転載（未キャッシュメンバーの拒否設定もfail-closedで除外）。
+- **全体通知**: 初期値OFF。`/tl_notify mode:once` で各配信回の1投稿目のみ `@everyone` 通知（候補0件の回・同枠の再試行では通知しない）。
+- **再紹介制限と履歴分離**: 一度紹介した投稿は `repeat_cooldown_hours`（初期168時間）除外します。自動TLの履歴（`recent_picks`）と手動 `/diary_gacha` の履歴（`gacha_recent_picks`）は分離しているため、手動ガチャで自動TL候補が枯渇しません。
+- 設定は `channel_manager/timeline_settings.json`（既定値：`source_mode: "all"`, `interval_hours: 24`, `timeline_lookback_hours: 24`, `lookback_hours: 720`, `messages_per_channel: 200`, `repeat_cooldown_hours: 168`, `notification_mode: "off"`）。状態は `channel_manager/data/timeline_state.json` に保存します。
+
+#### 5. おみくじ用Excel出力（`/omikuji_export`）
+- `ADMIN_ID` 本人が `/omikuji_export` を実行すると、登録済み・非表示の個人チャンネルおよび学年カテゴリ・`日報_外部参加` 内のテキストチャンネル（`📌チャンネル一覧` とBot投稿を除く）の全履歴から、カスタム絵文字 `Ni_logo2W` / `Ni_logo1B` が付いた本文あり投稿をバックグラウンド収集します。
+- 再実行で進捗確認、完了後に「おみくじ（番号・文言・ユーザーID）」「出典」「使い方・取得結果」の3シート構成でExcelを本人だけに添付返却します（`start` で開始番号指定、`refresh:True` で再収集）。
+- セル先頭が `=` / `+` / `-` / `@` 等の場合は文字列型＋`quotePrefix=True` を設定し、Excel上で編集しても数式として実行されないようにしています。結果はメモリ保持のためBot再起動で消えます。
+
+#### スラッシュコマンド一覧
+- **メンバー用**
+  - `/help` — コマンド一覧を表示
+  - `/find` — 名前の一部から閲覧可能な個人チャンネルを検索
+  - `/rename` — 自分の個人チャンネル名を変更
+  - `/invite` / `/invite_status` — 審査付き招待の申請・状態確認
+  - `/diary_gacha` — ランダムな日報を1件抽選（自分のみ表示・60秒クールダウン）
+  - `/reaction_search` — リアクション付き投稿を検索（自分のみ表示・60秒クールダウン）
+  - `/mydata` — 自分の登録・非表示状態を確認
+  - `/export_my_channel` — 自分のチャンネル投稿履歴をDMで受け取る（300秒クールダウン・上限8MB）
+  - `/delete_my_data` — 在籍したまま自分のチャンネルと登録データを削除
+  - `/leave` — チャンネルの扱い（削除／非表示／公開アーカイブ）を選んで退出
+  - `/privacy` — データの取り扱い説明を表示
+- **管理者用（サーバー管理／`ADMIN_ID` 専用）**
+  - `/sync_channels` / `/link_channel` / `/check_channel` — 個人チャンネルの一括・手動紐付けと確認
+  - `/update_index` — 全個人カテゴリの `📌チャンネル一覧` を再生成
+  - `/reset` — メンバーのロール・個人チャンネルを初期化してオンボーディングを再開（事前・事後DM通知）
+  - `/audit_data` — JSONとDiscord実態の不整合・非表示チャンネルのロール権限残存を検出
+  - `/cleanup_ghost_permissions` — 退出済みメンバーの残留権限を検出・削除（`dry_run:True` で確認後実行・公開アーカイブ所有者は保護）
+  - `/tl_setup` / `/tl_interval` / `/tl_boundary` / `/tl_notify` / `/tl_post` / `/tl_stop` — TL設定・境界管理・通知・配信制御
+  - `/omikuji_export` — おみくじ候補の収集・進捗確認・Excel出力（`ADMIN_ID` 本人のみ）
+  - `/update` — Raspberry Pi 上の2つのBotをまとめて更新・再起動（`ADMIN_ID` 本人のみ）
+  - `/botstatus` / `/recent_errors` — 稼働状況確認・直近エラーログ確認（1〜500行）
+
+---
+
+## カスタマイズ
+
+- **ステージBot（`stage_bot/storage.py`）**: `DEFAULT_NAME_TEMPLATE` / `DEFAULT_TOPIC_TEMPLATE`（`{username}` 置換）
+- **個人チャンネル管理Bot（`channel_manager/storage.py`）**: `GRADE_CATEGORIES`、`HIDDEN_RETENTION_DAYS`（既定30日）、`MAX_CHANNELS_PER_CATEGORY`（既定49）、`RULES_TEXT`
+- **TL設定（`channel_manager/timeline_settings.json`）**: `audience_role_names`、`source_mode`（`all` / `listed`）、`source_category_names`、`repeat_cooldown_hours` 等
+
+---
+
+## 開発・テスト
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest -q tests
 ```
 
-`once` はTL更新時の最初のカード1件だけに `@everyone` を付けます。候補がない回は通知しません。
-残りのカテゴリのカードや、同じ配信時間枠の途中再試行では全体通知を繰り返しません。
-`off` は全体メンションを付けません。サーバー別に保存され、再起動・`/tl_setup` 再実行後も維持します。
-通知ONにはBotの「@everyone、@here、すべてのロールにメンション」権限が必要です。
-個人のDiscord通知設定によって実際の通知方法は異なります。JSONの `notification_mode` はコマンド設定前の既定値です。
-
-**自動TL**: 初期値では24時間ごとに、直近24時間の投稿がある全カテゴリから各1件を抽選します。
-カテゴリが異なる場合は別々のカードを投稿するため、すべてのカテゴリの画像を大きく表示できます。
-`日報_A26-2` など細分化されたカテゴリも、それぞれ別カテゴリとして1件選びます。
-最近の投稿がないカテゴリ・対象外のカテゴリのカードは作りません。
-TLを見られるロール・メンバーが元チャンネルを読めない場合、そのチャンネルの投稿は転載しません。
-途中送信失敗時は、同じ配信時間枠で送信済みのカテゴリを飛ばして再開します。
-
-**手動ガチャ**: `/diary_gacha` で自分が閲覧できる投稿から1件を抽選し、本人だけに表示します。
-`/diary_gacha days:7` なら直近7日間、期間省略時は `lookback_hours`（初期値30日間）が対象です。
-TLの配信開始前や停止中でも使えます。1人につき60秒に1回まで利用できます。
-リアクションが0件の投稿も同じ確率で選びます。最近紹介した投稿は抽選対象から除外します。
-
-**再紹介の制限**: 一度紹介した投稿は初期設定で7日間（168時間）、再抽選の対象から除外します。
-自動TLの履歴（`recent_picks`）と手動 `/diary_gacha` の履歴（`gacha_recent_picks`）は分離して管理するため、
-手動ガチャの実行で自動TLの候補が枯渇することはありません。最近紹介した投稿しかないカテゴリは、その回の自動投稿をスキップします。
-全カテゴリに候補がなければTLには何も投稿せず、手動ガチャでは対象がないことを本人に表示します。
-`repeat_cooldown_hours` をJSONで変更できます（1～8760時間）。期限が過ぎ、検索対象期間内にある投稿は再び候補になります。
-投稿IDと紹介日時だけを配信状態ファイルに保存するため、再起動・`/tl_setup` 再実行後も除外履歴を維持します。
-送信に失敗した投稿を紹介済みにはせず、途中成功分はその都度記録します。
-更新直後はTLの直近500配信分（除外期間内）の元投稿リンクから履歴を引き継ぎます。
-過去の本人限定ガチャ結果は取得できないため、更新後に表示した分から履歴を共有します。
-
-**カード表示**: 投稿者の表示名とDiscordの表示アバター、元投稿の改行を保った本文（最大1800文字）、投稿日時、元投稿リンクを掲載します。
-画像添付があれば先頭の画像を大きく表示し、添付画像がない場合はDiscordのリンクプレビュー画像を引用します。
-スポイラー指定の添付画像は表示せず、添付実体をBotへ保存しません。表示前に投稿を再取得し、削除済みの投稿を除外します。
-Discordのフォントサイズ自体は変更できないため、大きなカードタイトルと長めの本文、改行で読みやすくしています。
-
-**設定JSON**: `source_mode: "all"`（初期値）は全カテゴリ、`source_mode: "listed"` は `source_category_names` にあるカテゴリだけを対象にします。
-既存のロール・権限で広く読めるカテゴリに管理用投稿がある場合は `listed` で対象を限定してください。
-TLと同じ名前のカテゴリ、Bot投稿、一覧チャンネル、非表示記録のあるチャンネルは除外します。
-通常テキストチャンネルのみが対象で、スレッド・フォーラムは対象外です。
-`timeline_lookback_hours` は自動TLの対象期間、`interval_hours` はコマンド設定前の配信間隔です。
-`/tl_interval` の設定があるサーバーではコマンドの設定を優先します。
-旧設定の `pickup_count` はカテゴリごとの自動抽選には使用しません。
-
-`/reaction_search emoji:⭐ days:7 minimum:2 limit:10` でリアクションから投稿を一覧表示できます。
-`channel` を指定すれば対象を1チャンネルに絞れます。本人が履歴を読める投稿だけを検索し、結果は実行者だけに表示します。
-リアクション数は絵文字ごとの件数の合計で、Bot自身のリアクションは除きます。1人につき60秒に1回まで利用できます。
-
-**取得速度と範囲**: 履歴取得は最大4チャンネルを並列処理し、最新投稿が対象期間より古いチャンネルは履歴API呼び出しを省きます。
-各ch最新 `messages_per_channel` 件（初期値200件）までが対象で、全履歴検索ではありません。
-本文の永続キャッシュは作らず、その都度現在の履歴を取得し、表示・転載前にも閲覧条件を確認します。
-
-状態は `channel_manager/data/timeline_state.json` に保存します。配信失敗時は15分以降に再試行し、正常時は毎分配信時刻を確認します。
-以前のAI版から更新する場合、`.env` の `OPENAI_API_KEY` と `OPENAI_SUMMARY_MODEL` は削除できます。
-旧JSONのAI用設定項目が残っていても使用しません。投稿本文を外部AIへ送信しません。
-Discordへ転載した抜粋は元投稿を削除しても自動削除されません。
-Botには対象チャンネルの閲覧・履歴参照、TLの作成・投稿権限とMembers/Message Content Intentが必要です。
+- テストは一時ディレクトリ・ダミー環境変数・Discord APIモックを使用し、本番Botや実データへは一切接続しません。
+- `tests/test_invites.py`（`fcntl`）および `tests/test_updater.py` のシェルテストは Linux 環境向けです。GitHub Actions（`.github/workflows/tests.yml`）の `ubuntu-latest`（Python 3.11 / 3.13）で全テストを実行しています。
+- 修正時のルールやモジュール対応表は `AGENTS.md` を参照してください。
