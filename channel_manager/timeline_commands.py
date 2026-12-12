@@ -6,10 +6,11 @@ import discord
 from discord import app_commands
 from discord.ext import tasks
 
-from bot_core import bot, logger
+from bot_core import bot, logger, notify_admin_error
 import timeline
 
 LAST_ATTEMPT = {}
+_FAILURE_NOTIFIED: set[int] = set()
 
 
 @bot.tree.command(name='tl_setup', description='TL専用カテゴリとチャンネルを作成し定期配信を開始します')
@@ -95,6 +96,8 @@ async def tl_boundary(interaction: discord.Interaction, category: discord.Catego
         except timeline.TimelineBoundaryError as error:
             await interaction.followup.send(str(error), ephemeral=True)
             return
+        if not getattr(interaction.guild, 'chunked', True):
+            await interaction.guild.chunk(cache=True)
         target = interaction.guild.get_channel(entry['channel_id']) if entry.get('channel_id') else None
         sources = list(timeline.source_channels(interaction.guild, config, destination=target))
         names = [f'・{c.name} (ID: {c.id})' for c in interaction.guild.categories if c.id in below]
@@ -157,10 +160,11 @@ async def diary_gacha(interaction: discord.Interaction,
         # 収集中に権限・非表示設定が変わったチャンネルは抽選から除外。
         allowed = {c.id for c in timeline.source_channels(interaction.guild, config, user=interaction.user)}
         entry = timeline.load_state().get(str(interaction.guild.id), {})
-        history = await timeline.pickup_history(interaction.guild, entry, config)
+        # ガチャの除外履歴は自動TL(recent_picks)と分離し、手動ガチャ連打によるTL枯渇を防ぐ。
+        history = timeline.active_pick_history(entry, config, key='gacha_recent_picks')
         candidates = timeline.unpicked([m for m in messages if m.channel.id in allowed], history)
         if not candidates:
-            entry['recent_picks'] = history
+            entry['gacha_recent_picks'] = history
             timeline.save_entry(interaction.guild.id, entry)
             await interaction.followup.send('対象の日報がありません。最近紹介した投稿しかないカテゴリはスキップします。新しい投稿を待つか、対象期間を確認してください。', ephemeral=True)
             return
@@ -178,7 +182,7 @@ async def diary_gacha(interaction: discord.Interaction,
         view = discord.ui.View()
         view.add_item(discord.ui.Button(label='元の日報を開く', url=message.jump_url))
         await interaction.followup.send(embed=embed, view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-        timeline.record_pick(interaction.guild.id, entry, history, message)
+        timeline.record_pick(interaction.guild.id, entry, history, message, key='gacha_recent_picks')
 
 
 
@@ -215,15 +219,19 @@ async def reaction_search(interaction: discord.Interaction, emoji: str | None = 
 async def timeline_tick():
     for guild in bot.guilds:
         # 配信失敗が続いた場合は15分間隔で再試行する。
-        if time.monotonic() - LAST_ATTEMPT.get(guild.id, -10000) < 900:
+        if guild.id in LAST_ATTEMPT and time.monotonic() - LAST_ATTEMPT[guild.id] < 900:
             continue
         try:
             state = timeline.load_state()
             if state.get(str(guild.id), {}).get('enabled'):
                 await timeline.publish(guild)
-        except Exception:
+            _FAILURE_NOTIFIED.discard(guild.id)
+        except Exception as error:
             LAST_ATTEMPT[guild.id] = time.monotonic()
             logger.exception('TLの定期配信に失敗しました（guild=%s）。15分後以降に再試行します。', guild.id)
+            if guild.id not in _FAILURE_NOTIFIED:
+                _FAILURE_NOTIFIED.add(guild.id)
+                await notify_admin_error(f'TL定期配信エラー（guild={guild.id}）', error)
 
 
 @timeline_tick.before_loop

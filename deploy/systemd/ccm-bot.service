@@ -1,5 +1,7 @@
 [Unit]
 Description=CCM channel manager Discord Bot
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple

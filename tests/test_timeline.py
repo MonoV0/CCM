@@ -370,7 +370,8 @@ async def test_manual_gacha_shares_recent_picks_and_does_not_fall_back_to_seen_p
     results = [i.followup.send.call_args for i in (first, second)]
     assert sum('embed' in r.kwargs for r in results) == 1
     assert any(r.args and '最近紹介した投稿しかないカテゴリ' in r.args[0] for r in results)
-    assert list(t.load_state()['1']['recent_picks']) == ['1']
+    assert list(t.load_state()['1']['gacha_recent_picks']) == ['1']
+    assert 'recent_picks' not in t.load_state()['1']
 
 
 async def test_category_boundary_prefers_saved_tl_even_after_rename_and_fails_closed(modules, monkeypatch, tmp_path):

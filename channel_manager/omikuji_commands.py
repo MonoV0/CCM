@@ -6,7 +6,7 @@ import discord
 from discord import app_commands
 
 from bot_core import bot, ADMIN_ID, logger
-from storage import load_data, load_hidden_data, GRADE_CATEGORIES
+from storage import load_data, load_hidden_data, GRADE_CATEGORIES, INDEX_CHANNEL_NAME
 from utils import is_personal_channel_category
 from omikuji import collect, workbook_bytes
 
@@ -42,8 +42,8 @@ async def omikuji_export(interaction: discord.Interaction,
             f"収集中: {job['done']}/{job['total']}チャンネル。後で同じコマンドを実行してください。", ephemeral=True)
         return
     if job and not refresh:
-        if job.get('failed'):
-            await interaction.followup.send('収集に失敗しました。ログを確認し、refresh:Trueで再試行してください。', ephemeral=True)
+        if job.get('failed') or job['task'].cancelled() or 'file' not in job:
+            await interaction.followup.send('収集に失敗または中断されました。ログを確認し、refresh:Trueで再試行してください。', ephemeral=True)
             return
         if len(job['file']) > interaction.guild.filesize_limit:
             await interaction.followup.send('Excelが添付容量の上限を超えました。管理者にログと収集範囲の確認を依頼してください。', ephemeral=True)
@@ -53,8 +53,14 @@ async def omikuji_export(interaction: discord.Interaction,
             file=discord.File(io.BytesIO(job['file']), filename='omikuji.xlsx'), ephemeral=True)
         return
     known = {int(cid) for cid in load_data().values()} | {int(cid) for cid in load_hidden_data()}
-    channels = [c for c in interaction.guild.text_channels if c.id in known or
-                (c.category and is_personal_channel_category(c.category.name, GRADE_CATEGORIES.values()))]
+    personal_bases = list(GRADE_CATEGORIES.values()) + ['日報_外部参加']
+    channels = [
+        c for c in interaction.guild.text_channels
+        if c.name != INDEX_CHANNEL_NAME and (
+            c.id in known or
+            (c.category and is_personal_channel_category(c.category.name, personal_bases))
+        )
+    ]
     job = {'done': 0, 'total': len(channels)}
     JOBS[key] = job
     job['task'] = asyncio.create_task(run_job(channels, job, start))

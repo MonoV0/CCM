@@ -30,22 +30,31 @@ if not logger.handlers:
 
 load_dotenv()
 TOKEN = os.getenv("CHANNEL_MANAGER_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID"))
+_admin_id_raw = os.getenv("ADMIN_ID")
+if not _admin_id_raw or not _admin_id_raw.isdigit():
+    raise RuntimeError("ADMIN_ID が .env に正しい数値で設定されていません。")
+ADMIN_ID = int(_admin_id_raw)
 
 intents = discord.Intents.default()
 intents.members = True
 intents.message_content = True
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+
 
 async def notify_admin_error(title: str, error: BaseException):
     """例外内容をログに記録し、管理者へDMで通知する共通ヘルパー"""
     tb = "".join(traceback.format_exception(type(error), error, error.__traceback__))
     logger.error(f"{title}\n{tb}")
     try:
-        admin = await bot.fetch_user(ADMIN_ID)
-        snippet = tb[-1500:] if len(tb) > 1500 else tb
-        await admin.send(f"🚨 **{title}**\n```\n{snippet}\n```")
+        admin = bot.get_user(ADMIN_ID) or await bot.fetch_user(ADMIN_ID)
+        safe_title = title[:200]
+        header = f"🚨 **{safe_title}**\n```\n"
+        footer = "\n```"
+        max_body = max(0, 2000 - len(header) - len(footer))
+        safe_tb = tb.replace("```", "'''")
+        snippet = safe_tb[-max_body:] if len(safe_tb) > max_body else safe_tb
+        await admin.send(f"{header}{snippet}{footer}")
     except Exception:
-        # 通知自体が失敗してもログには残っているので、致命的にはしない
+        # 通知自体が失敗してもログには残っているので致命的にはしない
         pass

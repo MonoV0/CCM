@@ -1,12 +1,15 @@
 """おみくじ候補の収集とExcel生成。Discordへの投稿は行わない。"""
+import asyncio
 import io
 
+import aiohttp
 import discord
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
 EMOJI_NAMES = {'Ni_logo2W', 'Ni_logo1B'}
+FORMULA_PREFIXES = ('=', '+', '-', '@', '\t', '\r')
 
 
 def matches(message):
@@ -19,9 +22,11 @@ async def collect(channels, progress):
     for channel in channels:
         try:
             async for message in channel.history(limit=None, oldest_first=True):
+                if getattr(message.author, 'bot', False):
+                    continue
                 if matches(message) and message.content.strip():
                     rows.append((message.id, message.content, message.author.name, message.jump_url))
-        except discord.HTTPException:
+        except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError):
             errors.append(str(channel.id))
         progress['done'] += 1
     rows.sort(key=lambda row: row[0])
@@ -39,8 +44,11 @@ def workbook_bytes(rows, errors, start):
         sheet.append([number, '', ''])
         for column, value in ((2, text), (3, username)):
             cell = sheet.cell(sheet.max_row, column)
-            cell.value = ILLEGAL_CHARACTERS_RE.sub('', value)
+            cleaned = ILLEGAL_CHARACTERS_RE.sub('', value)
+            cell.value = cleaned
             cell.data_type = 's'  # 投稿が「=」で始まっても数式として実行しない。
+            if cleaned.startswith(FORMULA_PREFIXES):
+                cell.quotePrefix = True  # Excelで編集しても数式として再評価させない。
         sources.append([number, url])
     notes = book.create_sheet('使い方・取得結果')
     for text in ['番号・文言・ユーザーIDは自由に編集できます。',

@@ -2,12 +2,16 @@
 スラッシュコマンド定義まとめ。
 """
 import io
+import math
 import time
 from datetime import datetime, timedelta
 
 import discord
+from discord import app_commands
 
 from bot_core import bot, ADMIN_ID, START_TIME
+from events import cleanup_expired_hidden_channels
+from invitations import status_text
 from storage import (
     GRADE_CATEGORIES,
     INDEX_CHANNEL_NAME,
@@ -16,14 +20,16 @@ from storage import (
     load_data,
     save_data,
     load_hidden_data,
+    load_kept_data,
+    load_invite_requests,
 )
+from updater import request_update
 from utils import (
     get_existing_channel,
     restore_channel_permissions,
     update_channel_index,
     is_personal_channel_category,
     make_privacy_embed,
-    make_self_panel_embed,
 )
 from views import (
     ResetConfirmView,
@@ -31,17 +37,15 @@ from views import (
     RenameModal,
     LeaveConfirmView,
     DeleteMyDataConfirmView,
-    ChannelSettingsView,
 )
-from events import cleanup_expired_hidden_channels
-from storage import load_invite_requests
-from invitations import status_text
-from updater import request_update
+
+DM_EXPORT_MAX_BYTES = 8 * 1024 * 1024
 
 
 @bot.tree.command(name="update", description="mainから両Botを更新・再起動します（管理者本人専用）")
-@discord.app_commands.guild_only()
-@discord.app_commands.checks.cooldown(1, 60, key=lambda interaction: interaction.user.id)
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.cooldown(1, 60, key=lambda interaction: interaction.user.id)
 async def update(interaction: discord.Interaction):
     if interaction.user.id != ADMIN_ID:
         await interaction.response.send_message("管理者のみ使用できます。", ephemeral=True)
@@ -64,6 +68,8 @@ async def update(interaction: discord.Interaction):
 
 
 @bot.tree.command(name="reset", description="メンバーのロールと個人チャンネルをリセットします（管理者用）")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
 async def reset(interaction: discord.Interaction, member: discord.Member):
     if interaction.user.id != ADMIN_ID:
         await interaction.response.send_message("管理者のみ使用できます。", ephemeral=True)
@@ -90,8 +96,11 @@ async def reset(interaction: discord.Interaction, member: discord.Member):
         ephemeral=True
     )
 
+
 @bot.tree.command(name="sync_channels", description="既存メンバーの個人チャンネルを一括で紐付けます（管理者用）")
-@discord.app_commands.describe(notify="対象チャンネルに同期完了の一言通知を投稿するか（デフォルト：しない）")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(notify="対象チャンネルに同期完了の一言通知を投稿するか（デフォルト：しない）")
 async def sync_channels(interaction: discord.Interaction, notify: bool = False):
     if interaction.user.id != ADMIN_ID:
         await interaction.response.send_message("管理者のみ使用できます。", ephemeral=True)
@@ -124,17 +133,25 @@ async def sync_channels(interaction: discord.Interaction, notify: bool = False):
         if len(unmatched) > 30:
             result += f"\n...ほか{len(unmatched) - 30}人"
 
-    # Discordのメッセージ長制限対策
     if len(result) > 1900:
         result = result[:1900] + "\n...(省略)"
 
     await interaction.followup.send(result, ephemeral=True)
 
+
 @bot.tree.command(name="link_channel", description="メンバーと個人チャンネルを手動で紐付けます（管理者用）")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
 async def link_channel(interaction: discord.Interaction, member: discord.Member, channel: discord.TextChannel):
     if interaction.user.id != ADMIN_ID:
         await interaction.response.send_message("管理者のみ使用できます。", ephemeral=True)
         return
+
+    if channel.name == INDEX_CHANNEL_NAME:
+        await interaction.response.send_message("⚠️ チャンネル一覧用チャンネルは紐付けできません。", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
 
     data = load_data()
     data[str(member.id)] = str(channel.id)
@@ -142,12 +159,15 @@ async def link_channel(interaction: discord.Interaction, member: discord.Member,
 
     await restore_channel_permissions(channel, interaction.guild, member)
 
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"✅ {member.display_name} と {channel.mention} を紐付けました（管理権限も付与済みです）。",
         ephemeral=True
     )
 
+
 @bot.tree.command(name="check_channel", description="指定したメンバーの個人チャンネルの紐付け状況を確認します（管理者用）")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
 async def check_channel(interaction: discord.Interaction, member: discord.Member):
     if interaction.user.id != ADMIN_ID:
         await interaction.response.send_message("管理者のみ使用できます。", ephemeral=True)
@@ -158,7 +178,6 @@ async def check_channel(interaction: discord.Interaction, member: discord.Member
     data = load_data()
     user_id = str(member.id)
 
-    # JSONに登録済みかどうかを直接チェック（フォールバック検索による自動保存を挟まず確認）
     if user_id in data:
         channel = interaction.guild.get_channel(int(data[user_id]))
         if channel:
@@ -173,7 +192,6 @@ async def check_channel(interaction: discord.Interaction, member: discord.Member
             )
         return
 
-    # JSONになければフォールバック検索を試す（実行すると見つかった場合はJSONに保存される）
     channel = await get_existing_channel(interaction.guild, member)
     if channel:
         await interaction.followup.send(
@@ -186,6 +204,7 @@ async def check_channel(interaction: discord.Interaction, member: discord.Member
             ephemeral=True
         )
 
+
 @bot.tree.command(name="help", description="このBotで使えるコマンド一覧を表示します")
 async def help_command(interaction: discord.Interaction):
     embed = discord.Embed(
@@ -197,9 +216,12 @@ async def help_command(interaction: discord.Interaction):
         name="👤 メンバー用コマンド",
         value=(
             "`/rename` — 自分の個人チャンネル名を変更します\n"
-            "`/invite` — 相手の名前・人物や関係性を入力して招待を申請します\n`/invite_status` — 招待申請の状態を確認します\n"
+            "`/invite` — 相手の名前・人物や関係性を入力して招待を申請します\n"
+            "`/invite_status` — 招待申請の状態を確認します\n"
             "`/leave` — 個人チャンネルの扱いを選んでからサーバーを退出します\n"
-            "`/find` — 名前の一部からメンバーの個人チャンネルを検索します\n"
+            "`/find` — 名前の一部から閲覧可能な個人チャンネルを検索します\n"
+            "`/diary_gacha` — ランダムな日報を1件引きます（自分だけに表示）\n"
+            "`/reaction_search` — リアクションの付いた最近の投稿を検索します\n"
             "`/mydata` — Botに登録されている自分のデータを確認します\n"
             "`/export_my_channel` — 自分のチャンネルの投稿内容をDMで受け取ります\n"
             "`/delete_my_data` — 在籍したまま自分のチャンネルと登録データを削除します\n"
@@ -219,7 +241,9 @@ async def help_command(interaction: discord.Interaction):
                 "`/check_channel` — 指定メンバーの紐付け状況を確認します\n"
                 "`/update` — mainから両Botを更新・再起動します（ADMIN_ID本人のみ）\n"
                 "`/update_index` — 全カテゴリのチャンネル一覧indexを再生成します\n"
-                "`/cleanup_ghost_permissions` — 退出済みメンバーの権限が残っているチャンネルを検出・削除します\n"
+                "`/tl_setup` / `/tl_interval` / `/tl_boundary` / `/tl_notify` / `/tl_post` / `/tl_stop` — TL設定・配信管理\n"
+                "`/omikuji_export` — おみくじ候補を収集してExcel出力します\n"
+                "`/cleanup_ghost_permissions` — 退出済みメンバーの権限設定を検出・削除します\n"
                 "`/audit_data` — 記録データと実際の状態の不整合を検出します\n"
                 "`/botstatus` — Botの稼働状況（レイテンシ・タスク・データファイル）を確認します\n"
                 "`/recent_errors` — 直近のエラーログを確認します"
@@ -231,39 +255,56 @@ async def help_command(interaction: discord.Interaction):
 
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
+
 @bot.tree.command(name="privacy", description="Botが保存するデータの取り扱いについて説明します")
 async def privacy(interaction: discord.Interaction):
     await interaction.response.send_message(embed=make_privacy_embed(), ephemeral=True)
 
+
 @bot.tree.command(name="find", description="名前の一部からメンバーの個人チャンネルを検索します")
+@app_commands.guild_only()
 async def find(interaction: discord.Interaction, name: str):
     await interaction.response.defer(ephemeral=True)
 
     guild = interaction.guild
     data = load_data()
+    hidden_data = load_hidden_data()
     query = name.lower()
 
     matches = []
     for user_id, channel_id in data.items():
+        if str(channel_id) in hidden_data:
+            continue
         member = guild.get_member(int(user_id))
         if not member:
             continue
         if query in member.display_name.lower() or query in member.name.lower():
             channel = guild.get_channel(int(channel_id))
-            if channel:
+            if channel and channel.permissions_for(interaction.user).view_channel:
                 matches.append(f"{member.mention} → {channel.mention}")
 
     if not matches:
-        await interaction.followup.send(f"「{name}」に一致するメンバーは見つかりませんでした。", ephemeral=True)
+        await interaction.followup.send(
+            f"「{discord.utils.escape_mentions(name)}」に一致する閲覧可能なメンバーは見つかりませんでした。",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
         return
 
     result = "\n".join(matches[:20])
     if len(matches) > 20:
         result += f"\n...ほか{len(matches) - 20}件"
 
-    await interaction.followup.send(f"🔍 検索結果：\n{result}", ephemeral=True)
+    await interaction.followup.send(
+        f"🔍 検索結果：\n{result}",
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
 
 @bot.tree.command(name="update_index", description="全カテゴリのチャンネル一覧indexを再生成します（管理者用）")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
 async def update_index(interaction: discord.Interaction):
     if interaction.user.id != ADMIN_ID:
         await interaction.response.send_message("管理者のみ使用できます。", ephemeral=True)
@@ -280,15 +321,18 @@ async def update_index(interaction: discord.Interaction):
             updated.append(category.name)
 
     await interaction.followup.send(
-        f"✅ 以下のカテゴリのチャンネル一覧を更新しました：\n" + "\n".join(updated),
+        "✅ 以下のカテゴリのチャンネル一覧を更新しました：\n" + ("\n".join(updated) or "（対象カテゴリなし）"),
         ephemeral=True
     )
+
 
 @bot.tree.command(
     name="cleanup_ghost_permissions",
     description="退出済みメンバーの権限設定が残っているチャンネルを検出・削除します（管理者用）"
 )
-@discord.app_commands.describe(dry_run="実際には削除せず対象一覧だけ確認する（デフォルト：確認のみ）")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(dry_run="実際には削除せず対象一覧だけ確認する（デフォルト：確認のみ）")
 async def cleanup_ghost_permissions(interaction: discord.Interaction, dry_run: bool = True):
     if interaction.user.id != ADMIN_ID:
         await interaction.response.send_message("管理者のみ使用できます。", ephemeral=True)
@@ -297,6 +341,10 @@ async def cleanup_ghost_permissions(interaction: discord.Interaction, dry_run: b
     await interaction.response.defer(ephemeral=True)
 
     guild = interaction.guild
+    if not getattr(guild, "chunked", True):
+        await guild.chunk(cache=True)
+
+    kept_data = load_kept_data()
     base_names = list(GRADE_CATEGORIES.values()) + ["日報_外部参加"]
     found = []
 
@@ -306,12 +354,12 @@ async def cleanup_ghost_permissions(interaction: discord.Interaction, dry_run: b
         for channel in category.channels:
             if not isinstance(channel, discord.TextChannel):
                 continue
+            kept_owner = kept_data.get(str(channel.id), {}).get("user_id")
             for target, _overwrite in list(channel.overwrites.items()):
-                # discord.Object になっているのは、対応する Member/Role が解決できなかった
-                # ケース（退出済みメンバー、または削除済みロール）。
-                # ロールはこのBotではmember/ex_memberの2つしか使わないため、ここに出てくるのは
-                # 実質的にほぼ「退出済みメンバーの個人権限（旧オーナー権限など）」のゴースト。
                 if isinstance(target, discord.Object):
+                    # 公開アーカイブとして明示保持中の退出者IDは再参加復帰用に温存する
+                    if kept_owner and str(target.id) == str(kept_owner):
+                        continue
                     found.append((channel, target.id))
                     if not dry_run:
                         try:
@@ -336,10 +384,13 @@ async def cleanup_ghost_permissions(interaction: discord.Interaction, dry_run: b
 
     await interaction.followup.send(result, ephemeral=True)
 
+
 @bot.tree.command(
     name="audit_data",
     description="Botの記録データ（JSON）と実際のDiscordの状態を突き合わせて不整合を検出します（管理者用）"
 )
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
 async def audit_data(interaction: discord.Interaction):
     if interaction.user.id != ADMIN_ID:
         await interaction.response.send_message("管理者のみ使用できます。", ephemeral=True)
@@ -348,8 +399,12 @@ async def audit_data(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
 
     guild = interaction.guild
+    if not getattr(guild, "chunked", True):
+        await guild.chunk(cache=True)
+
     data = load_data()
     hidden_data = load_hidden_data()
+    kept_data = load_kept_data()
     base_names = list(GRADE_CATEGORIES.values()) + ["日報_外部参加"]
 
     issues = []
@@ -360,10 +415,12 @@ async def audit_data(interaction: discord.Interaction):
         member = guild.get_member(int(user_id))
         if not channel:
             issues.append(f"⚠️ <@{user_id}> の記録先チャンネル(ID:{channel_id})が存在しません")
-        if not member:
+        if not member and str(channel_id) not in kept_data and str(channel_id) not in hidden_data:
             issues.append(f"⚠️ チャンネルID:{channel_id} の所有者(ID:{user_id})はサーバーに在籍していません")
 
-    # 2. hidden_channels.json：存在しないチャンネル／記録上は非表示なのに実際は@everyoneに見える設定のもの
+    # 2. hidden_channels.json：存在しないチャンネル／記録上は非表示なのに一般ロールから見える設定のもの
+    member_role = discord.utils.get(guild.roles, name="member")
+    ex_member_role = discord.utils.get(guild.roles, name="ex_member")
     for channel_id, info in hidden_data.items():
         channel = guild.get_channel(int(channel_id))
         if not channel:
@@ -372,6 +429,9 @@ async def audit_data(interaction: discord.Interaction):
         everyone_ow = channel.overwrites_for(guild.default_role)
         if everyone_ow.read_messages is not False:
             issues.append(f"⚠️ {channel.mention} は非表示記録がありますが、実際は@everyoneから見える設定のままです")
+        for role in (member_role, ex_member_role):
+            if role and channel.overwrites_for(role).read_messages is True:
+                issues.append(f"⚠️ {channel.mention} は非表示記録がありますが、ロール `{role.name}` から閲覧可能なままです")
 
     # 3. 実際に存在する個人チャンネルのうち、channel_data.jsonに未登録のもの
     linked_channel_ids = set(data.values())
@@ -394,15 +454,18 @@ async def audit_data(interaction: discord.Interaction):
     if len(result) > 1900:
         result = result[:1900] + "\n...(省略)"
 
-    await interaction.followup.send(result, ephemeral=True)
+    await interaction.followup.send(result, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
 
 @bot.tree.command(name="invite", description="招待申請フォームを開きます")
-@discord.app_commands.guild_only()
+@app_commands.guild_only()
+@app_commands.checks.cooldown(1, 60, key=lambda i: (i.guild_id, i.user.id))
 async def invite(interaction: discord.Interaction):
     await interaction.response.send_modal(InviteModal())
 
+
 @bot.tree.command(name="invite_status", description="自分の招待申請の状態・承認済みリンクを確認します")
-@discord.app_commands.guild_only()
+@app_commands.guild_only()
 async def invite_status(interaction: discord.Interaction, request_id: str | None = None):
     records = load_invite_requests()
     visible = {
@@ -420,10 +483,13 @@ async def invite_status(interaction: discord.Interaction, request_id: str | None
 
 
 @bot.tree.command(name="rename", description="自分の個人チャンネル名を変更します")
+@app_commands.guild_only()
 async def rename(interaction: discord.Interaction):
     await interaction.response.send_modal(RenameModal())
 
+
 @bot.tree.command(name="leave", description="サーバーを退出する前にチャンネルの処理を選択します")
+@app_commands.guild_only()
 async def leave(interaction: discord.Interaction):
     existing = await get_existing_channel(interaction.guild, interaction.user)
 
@@ -440,7 +506,9 @@ async def leave(interaction: discord.Interaction):
         ephemeral=True
     )
 
+
 @bot.tree.command(name="mydata", description="Botに登録されている自分のデータを確認します")
+@app_commands.guild_only()
 async def mydata(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
 
@@ -487,7 +555,10 @@ async def mydata(interaction: discord.Interaction):
 
     await interaction.followup.send(embed=embed, ephemeral=True)
 
+
 @bot.tree.command(name="export_my_channel", description="自分の個人チャンネルの投稿内容をDMでファイル受け取りします")
+@app_commands.guild_only()
+@app_commands.checks.cooldown(1, 300, key=lambda i: (i.guild_id, i.user.id))
 async def export_my_channel(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
 
@@ -509,8 +580,15 @@ async def export_my_channel(interaction: discord.Interaction):
         await interaction.followup.send("チャンネルにメッセージが見つかりませんでした。", ephemeral=True)
         return
 
-    text_data = "\n".join(lines)
-    buffer = io.BytesIO(text_data.encode("utf-8"))
+    raw_bytes = "\n".join(lines).encode("utf-8")
+    if len(raw_bytes) > DM_EXPORT_MAX_BYTES:
+        await interaction.followup.send(
+            f"❌ 履歴サイズがDMの添付上限（{DM_EXPORT_MAX_BYTES // (1024 * 1024)}MB）を超えました。管理者に相談してください。",
+            ephemeral=True,
+        )
+        return
+
+    buffer = io.BytesIO(raw_bytes)
     filename = f"{existing.name}_export.txt"
 
     try:
@@ -524,8 +602,15 @@ async def export_my_channel(interaction: discord.Interaction):
             "DMを送信できませんでした。DMを受け取れるよう設定を確認してから、もう一度お試しください。",
             ephemeral=True
         )
+    except discord.HTTPException:
+        await interaction.followup.send(
+            "❌ エクスポートのDM送信に失敗しました。時間を置いて再試行してください。",
+            ephemeral=True
+        )
+
 
 @bot.tree.command(name="delete_my_data", description="サーバーに残ったまま、自分の個人チャンネルと登録データを削除します")
+@app_commands.guild_only()
 async def delete_my_data(interaction: discord.Interaction):
     existing = await get_existing_channel(interaction.guild, interaction.user)
     if not existing:
@@ -542,28 +627,9 @@ async def delete_my_data(interaction: discord.Interaction):
         ephemeral=True
     )
 
-@bot.tree.command(name="setup_selfpanel", description="自分の個人チャンネルに設定パネルを設置します")
-async def setup_selfpanel(interaction: discord.Interaction):
-    data = load_data()
-    channel_id_str = data.get(str(interaction.user.id))
-
-    if channel_id_str is None:
-        await interaction.response.send_message(
-            "あなたに紐付けられた個人チャンネルが見つかりませんでした。", ephemeral=True
-        )
-        return
-
-    channel = interaction.guild.get_channel(int(channel_id_str))
-    if channel is None:
-        await interaction.response.send_message(
-            "登録されているチャンネルが見つかりませんでした（削除済みの可能性があります）。", ephemeral=True
-        )
-        return
-
-    await channel.send(embed=make_self_panel_embed(), view=ChannelSettingsView())
-    await interaction.response.send_message(f"✅ {channel.mention} に設定パネルを設置しました。", ephemeral=True)
 
 @bot.tree.command(name="botstatus", description="Botの稼働状況を確認します（管理者用）")
+@app_commands.default_permissions(administrator=True)
 async def botstatus(interaction: discord.Interaction):
     if interaction.user.id != ADMIN_ID:
         await interaction.response.send_message("管理者のみ使用できます。", ephemeral=True)
@@ -573,8 +639,10 @@ async def botstatus(interaction: discord.Interaction):
     hours, remainder = divmod(uptime_seconds, 3600)
     minutes, seconds = divmod(remainder, 60)
 
+    latency_text = f"{round(bot.latency * 1000)}ms" if math.isfinite(bot.latency) else "計測中"
+
     embed = discord.Embed(title="🩺 Bot稼働状況", color=0x5865F2)
-    embed.add_field(name="Discord APIレイテンシ", value=f"{round(bot.latency * 1000)}ms", inline=True)
+    embed.add_field(name="Discord APIレイテンシ", value=latency_text, inline=True)
     embed.add_field(name="起動からの経過時間", value=f"{hours}時間{minutes}分{seconds}秒", inline=True)
     embed.add_field(
         name="非表示チャンネル自動削除タスク",
@@ -599,9 +667,11 @@ async def botstatus(interaction: discord.Interaction):
 
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
+
 @bot.tree.command(name="recent_errors", description="直近のエラーログを表示します（管理者用）")
-@discord.app_commands.describe(lines="表示する行数（デフォルト：40）")
-async def recent_errors(interaction: discord.Interaction, lines: int = 40):
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(lines="表示する行数（1〜500、デフォルト：40）")
+async def recent_errors(interaction: discord.Interaction, lines: app_commands.Range[int, 1, 500] = 40):
     if interaction.user.id != ADMIN_ID:
         await interaction.response.send_message("管理者のみ使用できます。", ephemeral=True)
         return
@@ -610,7 +680,7 @@ async def recent_errors(interaction: discord.Interaction, lines: int = 40):
         await interaction.response.send_message("エラーログはまだありません（記録されたエラーがありません）。", ephemeral=True)
         return
 
-    with open(ERROR_LOG_FILE, "r", encoding="utf-8") as f:
+    with open(ERROR_LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
         all_lines = f.readlines()
 
     if not all_lines:
@@ -618,7 +688,8 @@ async def recent_errors(interaction: discord.Interaction, lines: int = 40):
         return
 
     recent = "".join(all_lines[-lines:])
-    preview = recent[-1900:] if len(recent) > 1900 else recent
+    safe_preview = recent.replace("```", "'''")
+    preview = safe_preview[-1850:] if len(safe_preview) > 1850 else safe_preview
 
     await interaction.response.send_message(
         content=f"直近{min(lines, len(all_lines))}行：\n```\n{preview}\n```",

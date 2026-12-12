@@ -12,7 +12,7 @@ import aiohttp
 import discord
 
 from bot_core import bot, ADMIN_ID, TOKEN, logger
-from storage import edit_invite_requests, load_invite_requests
+from storage import edit_invite_requests, load_invite_requests, load_hidden_data, GRADE_CATEGORIES, INDEX_CHANNEL_NAME
 
 INVITE_MAX_AGE = 86400
 REVIEW_MAX_AGE = 7 * 86400
@@ -39,7 +39,7 @@ def new_request(guild_id, applicant_id, invitee_name, relationship):
                 continue
             # 不明な発行結果は経過時間に関係なく管理者による調査が必要。
             active = existing["state"] in {"issuing", "failed"}
-            active |= existing["state"] in {"submitting", "pending"} and existing["review_expires_at"] > now
+            active |= existing["state"] == "pending" and existing["review_expires_at"] > now
             active |= existing["state"] == "ready" and existing["expires_at"] > now
             if active:
                 raise InviteError("同じ名前への処理中・有効な申請があります。管理者に確認してください。")
@@ -113,13 +113,44 @@ class InviteAPI:
         await self.request("DELETE", f"/invites/{code}")
 
 
+def select_invite_channel(guild):
+    """一時的なようこそch・個人ch・非表示chを避け、招待作成権限のある安定チャンネルを選ぶ。"""
+    personal_bases = tuple(GRADE_CATEGORIES.values()) + ("日報_外部参加",)
+    hidden = load_hidden_data()
+
+    def is_eligible(ch):
+        if not ch.permissions_for(guild.me).create_instant_invite:
+            return False
+        if getattr(ch, "name", None) == INDEX_CHANNEL_NAME or str(ch.id) in hidden:
+            return False
+        cat = getattr(ch, "category", None)
+        cat_name = getattr(cat, "name", "") if cat else ""
+        if cat_name == "ようこそ":
+            return False
+        if any(cat_name == base or cat_name.startswith(base + "-") for base in personal_bases):
+            return False
+        return True
+
+    chosen = next((ch for ch in guild.text_channels if is_eligible(ch)), None)
+    if chosen is not None:
+        return chosen
+    # 上記に該当がない場合のみ、ようこそ以外の作成可能チャンネルへフォールバック
+    return next(
+        (ch for ch in guild.text_channels
+         if ch.permissions_for(guild.me).create_instant_invite
+         and getattr(getattr(ch, "category", None), "name", "") != "ようこそ"),
+        None,
+    )
+
+
 async def issue_invite(request_id, record):
     code = None
+    ready_saved = False
     try:
         guild = bot.get_guild(record["guild_id"])
         if guild is None or guild.me is None:
             raise InviteError("Botのサーバー接続を確認してください。")
-        channel = next((ch for ch in guild.text_channels if ch.permissions_for(guild.me).create_instant_invite), None)
+        channel = select_invite_channel(guild)
         if channel is None:
             raise InviteError("招待を作成できるテキストチャンネルがありません。")
         async with InviteAPI() as api:
@@ -134,8 +165,12 @@ async def issue_invite(request_id, record):
                 raise InviteError("招待の利用回数・有効期限が要求と一致しません。")
             # 発行開始時点から数え、Discord側より保守的な期限にする。
             expires_at = record["decided_at"] + INVITE_MAX_AGE
-            return transition(request_id, {"issuing"}, "ready", expires_at=expires_at, delivery="pending")
+            saved = transition(request_id, {"issuing"}, "ready", expires_at=expires_at, delivery="pending")
+            ready_saved = True
+            return saved
     except Exception:
+        if ready_saved:
+            raise
         revoked = False
         if code:
             try:
@@ -145,7 +180,10 @@ async def issue_invite(request_id, record):
             except Exception:
                 logger.error("招待 %s の無効化を確認できません。管理者の調査が必要です。", request_id)
         # 書き込み自体が失敗しても issuing のままで再実行されない。
-        transition(request_id, {"issuing"}, "failed", revoked=revoked)
+        try:
+            transition(request_id, {"issuing"}, "failed", revoked=revoked)
+        except Exception:
+            logger.error("招待 %s の失敗状態保存に失敗しました。", request_id)
         raise
 
 

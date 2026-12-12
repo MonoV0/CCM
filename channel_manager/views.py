@@ -1,40 +1,39 @@
 """
 discord.ui のモーダル・ビュー定義まとめ。
 オンボーディング（ルール確認→参加区分→学年選択）、招待承認、
-チャンネル名変更、退出時の確認、リセット確認、設定パネルなど。
+チャンネル名変更、退出時の確認、リセット確認など。
 """
-from onboarding import finish_onboarding
-
 import asyncio
+from datetime import datetime, timezone
 
 import discord
 
+from bot_core import bot, ADMIN_ID, logger, notify_admin_error
+from invitations import (
+    InviteError, new_request, transition, decide, request_embed,
+    issue_invite, deliver_invite, send_dm,
+)
+from onboarding import finish_onboarding
 from storage import (
     GRADE_CATEGORIES,
+    HIDDEN_DATA_LOCK,
     HIDDEN_RETENTION_DAYS,
     RULES_TEXT,
     load_data,
     save_data,
     load_hidden_data,
     save_hidden_data,
-    load_starred_data,
-    save_starred_data,
-)
-from bot_core import bot, ADMIN_ID, logger
-from storage import load_invite_requests
-from invitations import (
-    InviteError, new_request, transition, decide, request_embed,
-    issue_invite, deliver_invite, send_dm,
+    load_invite_requests,
+    load_kept_data,
+    save_kept_data,
 )
 from utils import (
+    bot_channel_overwrite,
     create_personal_channel,
-    delete_favorites_category_if_empty,
     get_existing_channel,
-    get_or_create_favorites_category,
     hide_channel_from_others,
     make_embed,
     make_privacy_embed,
-    rebuild_favorites_index,
     restore_channel_permissions,
     update_channel_index,
 )
@@ -48,13 +47,46 @@ def onboarding_lock(user_id: int) -> asyncio.Lock:
     return _onboarding_locks.setdefault(user_id, asyncio.Lock())
 
 
+async def _handle_ui_error(interaction: discord.Interaction, error: Exception, source: str) -> None:
+    await notify_admin_error(f"UIエラー：{source}（実行者：{interaction.user}）", error)
+    try:
+        message = "⚠️ 操作中に内部エラーが発生しました。管理者に自動で通知されています。"
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+    except Exception:
+        pass
+
+
+class ManagedView(discord.ui.View):
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
+        await _handle_ui_error(interaction, error, type(self).__name__)
+
+
+class ManagedModal(discord.ui.Modal):
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await _handle_ui_error(interaction, error, type(self).__name__)
+
+
 def register_onboarding_views():
     """再起動後も、ようこそチャンネルや手続き途中のボタンが動くよう永続Viewとして登録する。"""
     for view in (RulesView(), RoleSelectView(), GradeSelectView()):
         bot.add_view(view)
 
 
-class RulesView(discord.ui.View):
+async def _assign_exclusive_role(guild, user, target_role_name: str) -> None:
+    """member / ex_member が同時に重複付与されないよう切り替える。"""
+    target_role = discord.utils.get(guild.roles, name=target_role_name)
+    other_name = "ex_member" if target_role_name == "member" else "member"
+    other_role = discord.utils.get(guild.roles, name=other_name)
+    if other_role and other_role in getattr(user, "roles", []):
+        await user.remove_roles(other_role)
+    if target_role and target_role not in getattr(user, "roles", []):
+        await user.add_roles(target_role)
+
+
+class RulesView(ManagedView):
     def __init__(self):
         super().__init__(timeout=None)
 
@@ -69,7 +101,7 @@ class RulesView(discord.ui.View):
         await interaction.response.send_message(embed=embed, view=RoleSelectView(), ephemeral=True)
 
 
-class RoleSelectView(discord.ui.View):
+class RoleSelectView(ManagedView):
     def __init__(self):
         super().__init__(timeout=None)
 
@@ -77,14 +109,14 @@ class RoleSelectView(discord.ui.View):
                        custom_id="ccm:onboarding:member")
     async def member_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
-        existing = await get_existing_channel(interaction.guild, interaction.user)
-        role = discord.utils.get(interaction.guild.roles, name="member")
-        if role:
-            await interaction.user.add_roles(role)
-        if existing:
-            await restore_channel_permissions(existing, interaction.guild, interaction.user)
-            await finish_onboarding(interaction, existing, restored=True)
-            return
+        async with onboarding_lock(interaction.user.id):
+            existing = await get_existing_channel(interaction.guild, interaction.user)
+            if existing:
+                await _assign_exclusive_role(interaction.guild, interaction.user, "member")
+                await restore_channel_permissions(existing, interaction.guild, interaction.user)
+                await finish_onboarding(interaction, existing, restored=True)
+                return
+        # 新規作成時は学年確定時に member ロールを付与する（Step3離脱でのロール先行付与を防ぐ）
         embed = make_embed(step=3, title="📅 学年を選んでください", description="あなたの学年を選択してください。")
         await interaction.followup.send(embed=embed, view=GradeSelectView(), ephemeral=True)
 
@@ -94,9 +126,7 @@ class RoleSelectView(discord.ui.View):
         await interaction.response.defer(ephemeral=True)
         async with onboarding_lock(interaction.user.id):
             existing = await get_existing_channel(interaction.guild, interaction.user)
-            role = discord.utils.get(interaction.guild.roles, name="ex_member")
-            if role:
-                await interaction.user.add_roles(role)
+            await _assign_exclusive_role(interaction.guild, interaction.user, "ex_member")
             if existing:
                 await restore_channel_permissions(existing, interaction.guild, interaction.user)
                 personal_channel = existing
@@ -108,29 +138,29 @@ class RoleSelectView(discord.ui.View):
                        custom_id="ccm:onboarding:existing")
     async def already_have_channel(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
-        existing = await get_existing_channel(interaction.guild, interaction.user)
-        if not existing:
-            await interaction.followup.send(
-                "個人チャンネルが見つかりませんでした。参加区分を選んでチャンネルを作成してください。", ephemeral=True
+        async with onboarding_lock(interaction.user.id):
+            existing = await get_existing_channel(interaction.guild, interaction.user)
+            if not existing:
+                await interaction.followup.send(
+                    "個人チャンネルが見つかりませんでした。参加区分を選んでチャンネルを作成してください。", ephemeral=True
+                )
+                return
+            external = existing.category and (
+                existing.category.name == "日報_外部参加" or existing.category.name.startswith("日報_外部参加-")
             )
-            return
-        external = existing.category and (
-            existing.category.name == "日報_外部参加" or existing.category.name.startswith("日報_外部参加-")
-        )
-        role = discord.utils.get(interaction.guild.roles, name="ex_member" if external else "member")
-        if role:
-            await interaction.user.add_roles(role)
-        await restore_channel_permissions(existing, interaction.guild, interaction.user)
+            await _assign_exclusive_role(interaction.guild, interaction.user, "ex_member" if external else "member")
+            await restore_channel_permissions(existing, interaction.guild, interaction.user)
         await finish_onboarding(interaction, existing, restored=True)
 
     @discord.ui.button(label="← 戻る", style=discord.ButtonStyle.danger, row=2,
                        custom_id="ccm:onboarding:back_to_rules")
     async def back_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
         member_role = discord.utils.get(interaction.guild.roles, name="member")
         ex_member_role = discord.utils.get(interaction.guild.roles, name="ex_member")
-        if member_role in interaction.user.roles:
+        if member_role and member_role in interaction.user.roles:
             await interaction.user.remove_roles(member_role)
-        if ex_member_role in interaction.user.roles:
+        if ex_member_role and ex_member_role in interaction.user.roles:
             await interaction.user.remove_roles(ex_member_role)
 
         embed = make_embed(
@@ -139,9 +169,10 @@ class RoleSelectView(discord.ui.View):
             description=RULES_TEXT,
             color=0x5865F2
         )
-        await interaction.response.send_message(embeds=[embed, make_privacy_embed()], view=RulesView(), ephemeral=True)
+        await interaction.followup.send(embeds=[embed, make_privacy_embed()], view=RulesView(), ephemeral=True)
 
-class GradeSelectView(discord.ui.View):
+
+class GradeSelectView(ManagedView):
     def __init__(self):
         super().__init__(timeout=None)
         grades_row0 = ["A21", "A22", "A23"]
@@ -164,10 +195,12 @@ class GradeButton(discord.ui.Button):
         async with onboarding_lock(interaction.user.id):
             existing = await get_existing_channel(interaction.guild, interaction.user)
             if existing:
+                await _assign_exclusive_role(interaction.guild, interaction.user, "member")
                 await restore_channel_permissions(existing, interaction.guild, interaction.user)
                 personal_channel = existing
             else:
                 personal_channel = await create_personal_channel(interaction.guild, interaction.user, self.category_name)
+                await _assign_exclusive_role(interaction.guild, interaction.user, "member")
         await finish_onboarding(interaction, personal_channel, restored=existing is not None)
 
 
@@ -177,8 +210,9 @@ class BackToRoleButton(discord.ui.Button):
                          custom_id="ccm:onboarding:back_to_role")
 
     async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
         member_role = discord.utils.get(interaction.guild.roles, name="member")
-        if member_role in interaction.user.roles:
+        if member_role and member_role in interaction.user.roles:
             await interaction.user.remove_roles(member_role)
 
         embed = make_embed(
@@ -186,19 +220,25 @@ class BackToRoleButton(discord.ui.Button):
             title="👥 参加区分を選んでください",
             description="あなたの参加区分を選択してください。\n\n🎓 **在学生・既卒生**\nデジタルハリウッド大学の在学生または既卒生\n\n👤 **外部参加**\nそれ以外の方"
         )
-        await interaction.response.edit_message(embed=embed, view=RoleSelectView())
+        await interaction.edit_original_response(embed=embed, view=RoleSelectView())
 
-class ResetConfirmView(discord.ui.View):
+
+class ResetConfirmView(ManagedView):
     def __init__(self, target_member, existing_channel):
         super().__init__(timeout=30)
         self.target_member = target_member
         self.existing_channel = existing_channel
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != ADMIN_ID:
+            await interaction.response.send_message("管理者のみ操作できます。", ephemeral=True)
+            return False
+        return True
+
     @discord.ui.button(label="✅ 実行する", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.edit_message(content="🔄 リセット処理を開始します…", view=None)
 
-        # 実行前に本人へ事前通知（届かなくても処理は続行する）
         try:
             channel_note = f"（対象チャンネル：{self.existing_channel.name}）" if self.existing_channel else ""
             await self.target_member.send(
@@ -221,21 +261,42 @@ async def perform_reset(interaction: discord.Interaction, member: discord.Member
 
     member_role = discord.utils.get(guild.roles, name="member")
     ex_member_role = discord.utils.get(guild.roles, name="ex_member")
-    if member_role in member.roles:
+    if member_role and member_role in member.roles:
         await member.remove_roles(member_role)
-    if ex_member_role in member.roles:
+    if ex_member_role and ex_member_role in member.roles:
         await member.remove_roles(ex_member_role)
 
     if existing:
         category = existing.category
-        await existing.delete(reason="管理者によるリセット")
+        try:
+            await existing.delete(reason="管理者によるリセット")
+        except discord.NotFound:
+            pass
+        except discord.HTTPException:
+            await interaction.followup.send(
+                "❌ チャンネルを削除できなかったため、管理記録を保持したまま中断しました。Bot権限を確認して再試行してください。",
+                ephemeral=True,
+            )
+            return
+
+        async with HIDDEN_DATA_LOCK:
+            hidden_data = load_hidden_data()
+            if str(existing.id) in hidden_data:
+                del hidden_data[str(existing.id)]
+                save_hidden_data(hidden_data)
+
+        kept_data = load_kept_data()
+        if str(existing.id) in kept_data:
+            del kept_data[str(existing.id)]
+            save_kept_data(kept_data)
+
         if category:
             try:
                 await update_channel_index(guild, category)
             except Exception:
                 pass
 
-    # JSONの紐付け情報も忘れずに削除（残っていると次回誤検出の原因になる）
+    # Discord 削除成功・NotFound・未存在時のみ管理記録を消す
     data = load_data()
     if str(member.id) in data:
         del data[str(member.id)]
@@ -243,12 +304,16 @@ async def perform_reset(interaction: discord.Interaction, member: discord.Member
 
     welcome_category = discord.utils.get(guild.categories, name="ようこそ")
     if not welcome_category:
-        welcome_category = await guild.create_category("ようこそ")
+        category_overwrites = {
+            guild.default_role: discord.PermissionOverwrite(read_messages=False),
+            guild.me: bot_channel_overwrite(),
+        }
+        welcome_category = await guild.create_category("ようこそ", overwrites=category_overwrites)
 
     overwrites = {
-        guild.default_role: discord.PermissionOverwrite(read_messages=False),
+        guild.default_role: discord.PermissionOverwrite(read_messages=False, send_messages=False),
         member: discord.PermissionOverwrite(read_messages=True, send_messages=False),
-        guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+        guild.me: bot_channel_overwrite(),
     }
     channel = await guild.create_text_channel(
         f"ようこそ-{member.name}",
@@ -263,7 +328,6 @@ async def perform_reset(interaction: discord.Interaction, member: discord.Member
     )
     await channel.send(content=member.mention, embeds=[embed, make_privacy_embed()], view=RulesView())
 
-    # 実行後に本人へ完了通知（届かなくても処理は続行する）
     try:
         await member.send(
             "✅ 管理者によるリセットが完了しました。チャンネルとロールが初期化されています。\n"
@@ -277,7 +341,8 @@ async def perform_reset(interaction: discord.Interaction, member: discord.Member
     except discord.NotFound:
         pass
 
-class InviteModal(discord.ui.Modal, title="招待申請"):
+
+class InviteModal(ManagedModal, title="招待申請"):
     name = discord.ui.TextInput(label="招待したい人の名前", placeholder="例：山田太郎（表示名でも構いません）", max_length=100, required=True)
     reason = discord.ui.TextInput(
         label="どんな人物か・あなたとの関係", style=discord.TextStyle.paragraph,
@@ -312,7 +377,7 @@ class InviteModal(discord.ui.Modal, title="招待申請"):
             )
 
 
-class ApprovalView(discord.ui.View):
+class ApprovalView(ManagedView):
     def __init__(self, request_id):
         super().__init__(timeout=None)
         self.request_id = request_id
@@ -333,6 +398,8 @@ class ApprovalView(discord.ui.View):
             logger.error("招待審査 %s の保存失敗: %s", self.request_id, type(error).__name__)
             await interaction.followup.send("申請記録を確認できないため停止しました。招待は発行していません。", ephemeral=True)
             return
+
+        self.stop()
 
         try:
             embed = request_embed(self.request_id, record)
@@ -363,11 +430,12 @@ class ApprovalView(discord.ui.View):
                 result = "✅ 承認・発行済み。配送を完了できませんでした。/invite_status で確認してください"
         else:
             result = "❌ 却下しました"
-            try:
-                await send_dm(record["applicant_id"], f"❌ 招待申請 `{self.request_id}`（{discord.utils.escape_markdown(record.get('invitee_name', record.get('username', '不明')))}）は却下されました。")
-            except Exception:
+            notified = await send_dm(
+                record["applicant_id"],
+                f"❌ 招待申請 `{self.request_id}`（{discord.utils.escape_markdown(record.get('invitee_name', record.get('username', '不明')))}）は却下されました。",
+            )
+            if not notified:
                 result += "（申請者への通知失敗）"
-        # 元の説明と承認対象を残し、判断者・結果を追跡できるようにする。
         try:
             record = load_invite_requests()[self.request_id]
             embed = request_embed(self.request_id, record)
@@ -385,7 +453,8 @@ class ApprovalView(discord.ui.View):
     async def reject(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.decide_request(interaction, False)
 
-class RenameModal(discord.ui.Modal, title="チャンネル名変更"):
+
+class RenameModal(ManagedModal, title="チャンネル名変更"):
     new_name = discord.ui.TextInput(
         label="新しいチャンネル名",
         placeholder="例：my-diary",
@@ -394,14 +463,16 @@ class RenameModal(discord.ui.Modal, title="チャンネル名変更"):
     )
 
     async def on_submit(self, interaction: discord.Interaction):
-        # 名前変更はレート制限（10分に2回）で待たされることがあるため、先に応答を確保する。
         await interaction.response.defer(ephemeral=True, thinking=True)
         existing = await get_existing_channel(interaction.guild, interaction.user)
         if not existing:
             await interaction.followup.send("個人チャンネルが見つかりませんでした。", ephemeral=True)
             return
 
-        new_name = self.new_name.value.lower().replace(" ", "-")
+        new_name = self.new_name.value.strip().lower().replace(" ", "-")
+        if not new_name:
+            await interaction.followup.send("❌ 空白のみのチャンネル名は設定できません。", ephemeral=True)
+            return
         try:
             await existing.edit(name=new_name)
         except discord.HTTPException:
@@ -417,7 +488,8 @@ class RenameModal(discord.ui.Modal, title="チャンネル名変更"):
                 logger.exception("チャンネル %s の一覧更新に失敗しました。", existing.id)
         await interaction.followup.send(f"チャンネル名を **{new_name}** に変更しました！", ephemeral=True)
 
-class LeaveConfirmView(discord.ui.View):
+
+class LeaveConfirmView(ManagedView):
     def __init__(self, channel):
         super().__init__(timeout=60)
         self.channel = channel
@@ -437,7 +509,7 @@ class LeaveConfirmView(discord.ui.View):
         )
 
 
-class HideConfirmView(discord.ui.View):
+class HideConfirmView(ManagedView):
     def __init__(self, member, guild, channel):
         super().__init__(timeout=30)
         self.member = member
@@ -458,44 +530,94 @@ class HideConfirmView(discord.ui.View):
     @discord.ui.button(label="👀 そのまま残す", style=discord.ButtonStyle.secondary)
     async def hide_no(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.edit_message(
-            content="10秒後にサーバーからキックします。\nキャンセルする場合は下のボタンを押してください。",
-            view=KickCancelView(member=self.member, guild=self.guild, channel=None, hide_channel=None)
+            content=(
+                "10秒後にチャンネルを公開アーカイブとして残したままサーバーからキックします。\n"
+                "再参加すると自動で元のチャンネルへ復帰します。キャンセルする場合は下のボタンを押してください。"
+            ),
+            view=KickCancelView(member=self.member, guild=self.guild, channel=None, hide_channel=None, keep_channel=self.channel)
         )
 
 
-class KickCancelView(discord.ui.View):
-    def __init__(self, member, guild, channel, hide_channel=None):
+class KickCancelView(ManagedView):
+    def __init__(self, member, guild, channel, hide_channel=None, keep_channel=None):
         super().__init__(timeout=10)
         self.member = member
         self.guild = guild
         self.channel = channel
         self.hide_channel = hide_channel
+        self.keep_channel = keep_channel
         self.cancelled = False
+        self._lock = asyncio.Lock()
 
     @discord.ui.button(label="❌ キャンセル", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        self.cancelled = True
-        self.stop()
+        async with self._lock:
+            self.cancelled = True
+            self.stop()
         await interaction.response.edit_message(
             content="退出をキャンセルしました。",
             view=None
         )
 
     async def on_timeout(self):
-        if not self.cancelled:
-            try:
-                if self.channel:
-                    category = self.channel.category
-                    await self.channel.delete(reason="退出に伴う個人チャンネル削除")
-                    if category:
-                        await update_channel_index(self.guild, category)
-                elif self.hide_channel:
-                    await hide_channel_from_others(self.hide_channel, self.guild, self.member.id)
-                await self.guild.kick(self.member, reason="退出申請によるキック")
-            except Exception:
-                pass
+        async with self._lock:
+            if self.cancelled:
+                return
+            self.cancelled = True
 
-class DeleteMyDataConfirmView(discord.ui.View):
+        # キック権限が無い環境で破壊操作だけ先行しないよう事前確認する
+        me = getattr(self.guild, "me", None)
+        perms = getattr(me, "guild_permissions", None)
+        if perms is not None and getattr(perms, "kick_members", True) is False:
+            logger.error("Kick Members 権限不足のため /leave 処理を中断しました: user_id=%s", self.member.id)
+            return
+
+        try:
+            if self.channel:
+                category = self.channel.category
+                try:
+                    await self.channel.delete(reason="退出に伴う個人チャンネル削除")
+                except discord.NotFound:
+                    pass
+                # 削除成功または NotFound 時のみ管理記録を消す
+                data = load_data()
+                if str(self.member.id) in data:
+                    del data[str(self.member.id)]
+                    save_data(data)
+                async with HIDDEN_DATA_LOCK:
+                    hidden_data = load_hidden_data()
+                    if str(self.channel.id) in hidden_data:
+                        del hidden_data[str(self.channel.id)]
+                        save_hidden_data(hidden_data)
+                kept_data = load_kept_data()
+                if str(self.channel.id) in kept_data:
+                    del kept_data[str(self.channel.id)]
+                    save_kept_data(kept_data)
+                if category:
+                    try:
+                        await update_channel_index(self.guild, category)
+                    except Exception:
+                        pass
+            elif self.hide_channel:
+                kept_data = load_kept_data()
+                if str(self.hide_channel.id) in kept_data:
+                    del kept_data[str(self.hide_channel.id)]
+                    save_kept_data(kept_data)
+                await hide_channel_from_others(self.hide_channel, self.guild, self.member.id)
+            elif self.keep_channel:
+                # 公開アーカイブとして明示登録し、on_member_remove で非表示化されないようにする
+                kept_data = load_kept_data()
+                kept_data[str(self.keep_channel.id)] = {
+                    "user_id": str(self.member.id),
+                    "kept_at": datetime.now(timezone.utc).isoformat(),
+                }
+                save_kept_data(kept_data)
+            await self.guild.kick(self.member, reason="退出申請によるキック")
+        except Exception as error:
+            await notify_admin_error(f"/leave 退出処理に失敗（user_id={self.member.id}）", error)
+
+
+class DeleteMyDataConfirmView(ManagedView):
     def __init__(self, channel):
         super().__init__(timeout=30)
         self.channel = channel
@@ -512,10 +634,13 @@ class DeleteMyDataConfirmView(discord.ui.View):
         except discord.NotFound:
             pass  # 既に削除されていれば登録データの削除を続行する
         except discord.HTTPException:
-            await interaction.edit_original_response(
-                content="❌ チャンネルを削除できませんでした。登録データは保持しています。時間を置くかBotの権限を確認して再試行してください。",
-                view=None,
-            )
+            try:
+                await interaction.edit_original_response(
+                    content="❌ チャンネルを削除できませんでした。登録データは保持しています。時間を置くかBotの権限を確認して再試行してください。",
+                    view=None,
+                )
+            except discord.NotFound:
+                pass
             return
 
         data = load_data()
@@ -524,67 +649,42 @@ class DeleteMyDataConfirmView(discord.ui.View):
             del data[user_id]
             save_data(data)
 
-        hidden_data = load_hidden_data()
         channel_id = str(self.channel.id)
-        if channel_id in hidden_data:
-            del hidden_data[channel_id]
-            save_hidden_data(hidden_data)
+        async with HIDDEN_DATA_LOCK:
+            hidden_data = load_hidden_data()
+            if channel_id in hidden_data:
+                del hidden_data[channel_id]
+                save_hidden_data(hidden_data)
+
+        kept_data = load_kept_data()
+        if channel_id in kept_data:
+            del kept_data[channel_id]
+            save_kept_data(kept_data)
 
         if category:
             try:
                 await update_channel_index(guild, category)
             except discord.HTTPException:
-                pass  # 一覧更新の失敗を、削除の失敗として扱わない
+                pass
 
         member_role = discord.utils.get(guild.roles, name="member")
         ex_member_role = discord.utils.get(guild.roles, name="ex_member")
-        if member_role in member.roles:
-            await member.remove_roles(member_role)
-        if ex_member_role in member.roles:
-            await member.remove_roles(ex_member_role)
+        try:
+            if member_role and member_role in member.roles:
+                await member.remove_roles(member_role)
+            if ex_member_role and ex_member_role in member.roles:
+                await member.remove_roles(ex_member_role)
+        except discord.HTTPException:
+            logger.exception("自己データ削除後のロール剥奪に失敗しました: user_id=%s", member.id)
 
-        await interaction.edit_original_response(
-            content="✅ あなたのチャンネルと登録データを完全に削除しました。サーバー自体は継続して利用できます。",
-            view=None
-        )
+        try:
+            await interaction.edit_original_response(
+                content="✅ あなたのチャンネルと登録データを完全に削除しました。サーバー自体は継続して利用できます。",
+                view=None
+            )
+        except discord.NotFound:
+            pass
 
     @discord.ui.button(label="❌ キャンセル", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.edit_message(content="削除をキャンセルしました。", view=None)
-
-class ChannelSettingsView(discord.ui.View):
-    """全チャンネル共通のテンプレートView。
-    on_ready で一度だけ bot.add_view() すれば、Bot再起動後も全パネルのボタンが機能し続ける。
-    お気に入りは「押した本人のための個人ブックマーク」であり、チャンネルの所有者かどうかは無関係。
-    そのため toggle_star は所有者チェックを行わず、押した本人の starred_channels に記録する。"""
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    @discord.ui.button(label="⭐ このチャンネルをお気に入りに追加/解除", style=discord.ButtonStyle.secondary, custom_id="star_toggle")
-    async def toggle_star(self, interaction: discord.Interaction, button: discord.ui.Button):
-        # カテゴリ作成や一覧の書き直しで3秒を超え得るため、先に応答を確保する。
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        data = load_starred_data()
-        user_id = str(interaction.user.id)
-        channel_id = str(interaction.channel.id)
-        entry = data.get(user_id, {"channels": [], "category_id": None, "index_channel_id": None})
-        starred = entry.get("channels", [])
-
-        if channel_id in starred:
-            starred.remove(channel_id)
-            entry["channels"] = starred
-            data[user_id] = entry
-            await delete_favorites_category_if_empty(interaction.guild, entry)
-            if entry.get("index_channel_id"):
-                await rebuild_favorites_index(interaction.guild, interaction.user, entry)
-            save_starred_data(data)
-            await interaction.followup.send("⭐ お気に入りから解除しました。", ephemeral=True)
-        else:
-            starred.append(channel_id)
-            entry["channels"] = starred
-            entry = await get_or_create_favorites_category(interaction.guild, interaction.user, data)
-            entry["channels"] = starred
-            data[user_id] = entry
-            await rebuild_favorites_index(interaction.guild, interaction.user, entry)
-            save_starred_data(data)
-            await interaction.followup.send("⭐ お気に入りに登録しました。", ephemeral=True)

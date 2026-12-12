@@ -1,21 +1,29 @@
 """
-永続化まわり: channel_data / hidden_channels / starred_channels のJSON読み書きと、
+永続化まわり: channel_data / hidden_channels / kept_channels のJSON読み書きと、
 グレード（学年）カテゴリなどの静的な設定値。
 """
+import asyncio
 import json
+import logging
 import os
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
+_log = logging.getLogger("channel_manager")
+
 DATA_FILE = Path("channel_data.json")
 HIDDEN_DATA_FILE = Path("hidden_channels.json")
-STARRED_DATA_FILE = Path("starred_channels.json")
+KEPT_DATA_FILE = Path("kept_channels.json")
 ERROR_LOG_FILE = Path("bot_errors.log")
 
 HIDDEN_RETENTION_DAYS = 30
 
 INVITE_DATA_FILE = Path("invite_requests.json")
+
+HIDDEN_DATA_LOCK = asyncio.Lock()
+CHANNEL_DATA_LOCK = asyncio.Lock()
 
 
 def atomic_write_json(path: Path, data, *, prefix: str | None = None, **dump_kwargs):
@@ -37,6 +45,25 @@ def atomic_write_json(path: Path, data, *, prefix: str | None = None, **dump_kwa
     finally:
         if os.path.exists(name):
             os.unlink(name)
+
+
+def _load_dict_with_backup(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            raise json.JSONDecodeError("Expected JSON object", "", 0)
+        return loaded
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        backup = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+        try:
+            os.replace(path, backup)
+            _log.error("%s の読み込みに失敗しました。%s に退避し、初期値を使用します。", path, backup)
+        except OSError:
+            _log.exception("%s の読み込みと退避に失敗しました。初期値を使用します。", path)
+        return {}
 
 
 def load_invite_requests() -> dict:
@@ -65,34 +92,31 @@ def edit_invite_requests():
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
+
 def load_data() -> dict:
-    if not DATA_FILE.exists():
-        return {}
-    with open(DATA_FILE, "r") as f:
-        return json.load(f)
+    return _load_dict_with_backup(DATA_FILE)
+
 
 def save_data(data: dict):
-    atomic_write_json(DATA_FILE, data, indent=2)
+    atomic_write_json(DATA_FILE, data, ensure_ascii=False, indent=2)
+
 
 def load_hidden_data() -> dict:
     """{channel_id(str): {"user_id": str, "hidden_at": iso8601}} を保持する"""
-    if not HIDDEN_DATA_FILE.exists():
-        return {}
-    with open(HIDDEN_DATA_FILE, "r") as f:
-        return json.load(f)
+    return _load_dict_with_backup(HIDDEN_DATA_FILE)
+
 
 def save_hidden_data(data: dict):
-    atomic_write_json(HIDDEN_DATA_FILE, data, indent=2)
+    atomic_write_json(HIDDEN_DATA_FILE, data, ensure_ascii=False, indent=2)
 
-def load_starred_data() -> dict:
-    """{user_id(str): {"channels": [channel_id(str), ...], "category_id": str|None, "index_channel_id": str|None}} を保持する"""
-    if not STARRED_DATA_FILE.exists():
-        return {}
-    with open(STARRED_DATA_FILE, "r") as f:
-        return json.load(f)
 
-def save_starred_data(data: dict):
-    atomic_write_json(STARRED_DATA_FILE, data, indent=2)
+def load_kept_data() -> dict:
+    """{channel_id(str): {"user_id": str, "kept_at": iso8601}} — /leaveで「そのまま残す」を選んだ公開アーカイブ"""
+    return _load_dict_with_backup(KEPT_DATA_FILE)
+
+
+def save_kept_data(data: dict):
+    atomic_write_json(KEPT_DATA_FILE, data, ensure_ascii=False, indent=2)
 
 GRADE_CATEGORIES = {
     "A21": "日報_A21",

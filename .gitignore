@@ -1,8 +1,14 @@
 .env
 __pycache__/
 .pytest_cache/
-# 招待記録は個人情報・期限付き招待コードを含むためコミットしない
+# 実行時データ・ログ（個人情報・招待コード・稼働状態を含むためコミットしない）
 invite_requests.json
 invite_requests.lock
 .invite-*
+channel_data.json
+hidden_channels.json
+kept_channels.json
+starred_channels.json
+*.log
+data/
 .venv/
