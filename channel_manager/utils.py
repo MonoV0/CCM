@@ -16,9 +16,12 @@ from storage import (
     load_kept_data,
     save_kept_data,
     GRADE_CATEGORIES,
+    EXTERNAL_CATEGORY_NAME,
     INDEX_CHANNEL_NAME,
     MAX_CHANNELS_PER_CATEGORY,
     HIDDEN_RETENTION_DAYS,
+    RULES_TEXT,
+    personal_category_bases,
 )
 from bot_core import ADMIN_ID, logger
 
@@ -92,39 +95,110 @@ def get_channel_owner_id(channel_id: int) -> int | None:
     return None
 
 
+def make_guide_embed(member=None) -> discord.Embed:
+    """参加時オンボーディング用のサーバー使い方ガイドembed（おみくじ・TLは記載しない）。"""
+    grade_names = list(GRADE_CATEGORIES.values())
+    if len(grade_names) >= 2:
+        grade_range = f"`{grade_names[0]}`〜`{grade_names[-1]}`"
+    elif grade_names:
+        grade_range = f"`{grade_names[0]}`"
+    else:
+        grade_range = "学年カテゴリ"
+
+    prefix = f"{member.mention} ようこそ！\n" if member is not None else ""
+    embed = make_embed(
+        step=1,
+        title="📖 CCM サーバーガイド",
+        description=(
+            f"{prefix}"
+            "参加手続きを進める前に、このサーバーの使い方・利用規約・データの取り扱いをご確認ください。\n"
+            "下のボタンで同意すると、**参加区分選択 → 学年選択**（在学生・既卒生のみ）を経て個人チャンネルが用意されます。"
+        ),
+        color=0x5865F2,
+    )
+    embed.add_field(
+        name="📝 個人チャンネル（日報・メモなど）",
+        value=(
+            f"・{grade_range} または `{EXTERNAL_CATEGORY_NAME}` に自分専用のチャンネルが作られます（既存チャンネルがある場合は復帰できます）。\n"
+            f"・各カテゴリ先頭の **{INDEX_CHANNEL_NAME}** や `/find` で閲覧可能なチャンネルを探せます。\n"
+            "・チャンネル名変更は `/rename` で行えます。"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="📨 メンバーの招待（審査制）",
+        value=(
+            "・`/invite` から相手の名前と関係性を入力して申請します。\n"
+            "・管理者の承認後、1回限り・24時間有効の招待リンクが申請者へDMされます（確認は `/invite_status`）。"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="🎤 一時ステージ（通話・作業・配信）",
+        value=(
+            "・「ステージを作成」ボイスチャンネルに参加すると専用ステージが自動作成され、全員退出で自動削除されます。\n"
+            "・公開／非公開・パスワード／チケット招待・サブ管理者・配信告知などが利用できます（詳細は `/stage-help`）。"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="🚪 退出・データ管理",
+        value=(
+            f"・`/leave`：個人チャンネルを「削除」「非表示（{HIDDEN_RETENTION_DAYS}日後自動削除）」「そのまま残す（公開アーカイブ）」から選んで退出できます。\n"
+            "・`/export_my_channel`（履歴DM受け取り）・`/delete_my_data`（在籍したまま削除）・`/mydata`・`/privacy`・`/help`"
+        ),
+        inline=False,
+    )
+    return embed
+
+
+def make_rules_embed() -> discord.Embed:
+    """利用規約embed。"""
+    return discord.Embed(
+        title="📋 利用規約",
+        description=RULES_TEXT,
+        color=0x5865F2,
+    )
+
+
 def make_privacy_embed() -> discord.Embed:
     """データの取り扱いについての説明embed。オンボーディング時と /privacy コマンドの両方で使う。"""
     embed = discord.Embed(title="🔒 データの取り扱いについて", color=0x57F287)
     embed.add_field(
         name="📌 保存する情報",
         value=(
-            "・あなたのDiscordユーザーID\n"
-            "・作成された個人チャンネルのID\n"
-            "・TL・ガチャで紹介した投稿IDと紹介日時（再紹介を避けるため、設定された期間保持）\n"
-            "（メッセージ内容そのものはBot側のデータベースには保存されません。Discord上のチャンネルに残るのみです）"
+            "・あなたのDiscordユーザーIDと個人チャンネルIDの紐付け\n"
+            "・退出時のチャンネル管理記録（非表示化日時・公開アーカイブ登録日時）\n"
+            "・`/invite` の招待申請記録（申請者ID・相手の名前・人物/関係性・審査結果・招待コード・有効期限）\n"
+            "・一時ステージBot利用時の一時設定（作成者・サブ管理者・招待/ブロックID・パスワードはステージ終了時に削除）およびマイ・プリセット設定\n"
+            "（個人チャンネルのメッセージ内容そのものはBot側のデータベースには保存されません。Discord上のチャンネルに残るのみです）"
         ),
         inline=False
     )
     embed.add_field(
         name="⏳ 保持期間",
         value=(
-            "・通常利用中は上記の紐付けのみを保持します。\n"
+            "・通常利用中は個人チャンネルの紐付けを保持します。\n"
             f"・`/leave` で「非表示にする」を選んだ場合、非表示化から**{HIDDEN_RETENTION_DAYS}日後**にチャンネルごと自動的に完全削除されます。\n"
             "・`/leave` で「そのまま残す」を選んだ場合は、公開アーカイブとして保持され、再参加時に自動で復帰します。\n"
-            f"・`/leave` を使わない退出・キック・除名の場合は非表示化され、管理者のみ閲覧可能な状態で保持後{HIDDEN_RETENTION_DAYS}日後に自動削除されます。"
+            f"・`/leave` を使わない退出・キック・除名の場合は非表示化され、管理者のみ閲覧可能な状態で保持後**{HIDDEN_RETENTION_DAYS}日後**に自動削除されます。"
         ),
         inline=False
     )
     embed.add_field(
         name="👀 アクセスできる人",
-        value="・通常時：本人／member・ex_memberロールを持つメンバー\n・非表示化後：管理者のみ",
+        value=(
+            f"・通常時：本人／`member`・`ex_member`ロールを持つメンバー（閲覧制限のないチャンネルは `{INDEX_CHANNEL_NAME}` にも掲載されます）\n"
+            "・非表示化後：管理者のみ\n"
+            "・`/invite` の申請内容：審査を行う管理者のみ（承認後に申請者へ届く転送用メッセージに人物説明は含まれません）"
+        ),
         inline=False
     )
     embed.add_field(
         name="🧰 本人が使えるセルフサービスコマンド",
         value=(
             "`/mydata` — 自分の登録状況を確認\n"
-            "`/export_my_channel` — 自分のチャンネルの投稿内容をファイルで受け取る\n"
+            "`/export_my_channel` — 自分のチャンネルの投稿内容をDMでファイル受け取り\n"
             "`/delete_my_data` — 在籍したまま自分のチャンネルと登録データを削除\n"
             "`/privacy` — この説明をいつでも再表示"
         ),
@@ -135,13 +209,17 @@ def make_privacy_embed() -> discord.Embed:
         value="・`/reset` が管理者によって実行された場合、事前と事後にDMで通知が届きます。",
         inline=False
     )
-    embed.add_field(
-        name="🎲 TLと日報ガチャ",
-        value="管理者がTLを有効にした場合、対象カテゴリからランダムに選ばれた投稿者の表示名・アイコン・日報本文・画像・リンクをTLに掲載します。TL読者が閲覧できないチャンネルや非表示チャンネルは対象外です。/diary_gacha の結果は実行者だけに表示されます。TLの投稿はDiscord上に残るため、削除が必要な場合は管理者に連絡してください。",
-        inline=False,
-    )
     embed.set_footer(text="ご不明点があれば管理者までお気軽にご連絡ください。")
     return embed
+
+
+def make_onboarding_step1_embeds(member=None) -> list[discord.Embed]:
+    """オンボーディングStep 1の3 Embed（①サーバーガイド → ②利用規約 → ③データの取り扱い）を返す。"""
+    return [
+        make_guide_embed(member),
+        make_rules_embed(),
+        make_privacy_embed(),
+    ]
 
 
 def make_embed(step: int, title: str, description: str, color: int = 0x5865F2) -> discord.Embed:
@@ -178,7 +256,7 @@ async def get_existing_channel(guild, member):
             save_data(data)
 
     # フォールバック検索（細分化カテゴリ「-2」「-3」なども対象）
-    all_category_names = list(GRADE_CATEGORIES.values()) + ["日報_外部参加"]
+    all_category_names = personal_category_bases()
     channel_name = member.name.lower().replace(" ", "-")
 
     target_categories = [
@@ -417,7 +495,8 @@ async def create_personal_channel(guild, member, category_name):
             f"{member.mention} ここがあなた専用のチャンネルです👋\n"
             "日報などは自由にここに投稿してください。\n\n"
             "💡 チャンネル名の変更は `/rename`\n"
-            "💡 このサーバー・Botの使い方は `/help` で確認できます。"
+            "💡 コマンド一覧は `/help`（一時ステージは `/stage-help`）\n"
+            "💡 データの取り扱いは `/privacy` でいつでも確認できます。"
         ),
         color=0x57F287
     )

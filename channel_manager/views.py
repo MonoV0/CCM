@@ -15,10 +15,10 @@ from invitations import (
 )
 from onboarding import finish_onboarding
 from storage import (
+    EXTERNAL_CATEGORY_NAME,
     GRADE_CATEGORIES,
     HIDDEN_DATA_LOCK,
     HIDDEN_RETENTION_DAYS,
-    RULES_TEXT,
     load_data,
     save_data,
     load_hidden_data,
@@ -33,7 +33,7 @@ from utils import (
     get_existing_channel,
     hide_channel_from_others,
     make_embed,
-    make_privacy_embed,
+    make_onboarding_step1_embeds,
     restore_channel_permissions,
     update_channel_index,
 )
@@ -131,7 +131,7 @@ class RoleSelectView(ManagedView):
                 await restore_channel_permissions(existing, interaction.guild, interaction.user)
                 personal_channel = existing
             else:
-                personal_channel = await create_personal_channel(interaction.guild, interaction.user, "日報_外部参加")
+                personal_channel = await create_personal_channel(interaction.guild, interaction.user, EXTERNAL_CATEGORY_NAME)
         await finish_onboarding(interaction, personal_channel, restored=existing is not None)
 
     @discord.ui.button(label="🔍 すでにチャンネルを持っている", style=discord.ButtonStyle.success, row=1,
@@ -146,7 +146,8 @@ class RoleSelectView(ManagedView):
                 )
                 return
             external = existing.category and (
-                existing.category.name == "日報_外部参加" or existing.category.name.startswith("日報_外部参加-")
+                existing.category.name == EXTERNAL_CATEGORY_NAME
+                or existing.category.name.startswith(EXTERNAL_CATEGORY_NAME + "-")
             )
             await _assign_exclusive_role(interaction.guild, interaction.user, "ex_member" if external else "member")
             await restore_channel_permissions(existing, interaction.guild, interaction.user)
@@ -163,25 +164,23 @@ class RoleSelectView(ManagedView):
         if ex_member_role and ex_member_role in interaction.user.roles:
             await interaction.user.remove_roles(ex_member_role)
 
-        embed = make_embed(
-            step=1,
-            title="📋 利用規約",
-            description=RULES_TEXT,
-            color=0x5865F2
-        )
-        await interaction.followup.send(embeds=[embed, make_privacy_embed()], view=RulesView(), ephemeral=True)
+        await interaction.followup.send(embeds=make_onboarding_step1_embeds(), view=RulesView(), ephemeral=True)
+
+
+GRADE_BUTTONS_PER_ROW = 4
 
 
 class GradeSelectView(ManagedView):
     def __init__(self):
         super().__init__(timeout=None)
-        grades_row0 = ["A21", "A22", "A23"]
-        grades_row1 = ["A24", "A25", "A26"]
-        for grade in grades_row0:
-            self.add_item(GradeButton(grade=grade, category_name=GRADE_CATEGORIES[grade], row=0))
-        for grade in grades_row1:
-            self.add_item(GradeButton(grade=grade, category_name=GRADE_CATEGORIES[grade], row=1))
-        self.add_item(BackToRoleButton())
+        grades = list(GRADE_CATEGORIES.items())
+        if len(grades) > GRADE_BUTTONS_PER_ROW * 4:
+            raise ValueError("GRADE_CATEGORIES exceeds Discord View row capacity")
+        for idx, (grade, category_name) in enumerate(grades):
+            row = idx // GRADE_BUTTONS_PER_ROW
+            self.add_item(GradeButton(grade=grade, category_name=category_name, row=row))
+        back_row = (len(grades) - 1) // GRADE_BUTTONS_PER_ROW + 1 if grades else 0
+        self.add_item(BackToRoleButton(row=back_row))
 
 
 class GradeButton(discord.ui.Button):
@@ -205,8 +204,8 @@ class GradeButton(discord.ui.Button):
 
 
 class BackToRoleButton(discord.ui.Button):
-    def __init__(self):
-        super().__init__(label="← 戻る", style=discord.ButtonStyle.danger, row=2,
+    def __init__(self, row: int = 2):
+        super().__init__(label="← 戻る", style=discord.ButtonStyle.danger, row=row,
                          custom_id="ccm:onboarding:back_to_role")
 
     async def callback(self, interaction: discord.Interaction):
@@ -321,12 +320,7 @@ async def perform_reset(interaction: discord.Interaction, member: discord.Member
         overwrites=overwrites
     )
 
-    embed = make_embed(
-        step=1,
-        title="📋 利用規約",
-        description=f"{member.mention} ようこそ！\nまず以下の利用規約とデータの取り扱いについてお読みください。\n\n{RULES_TEXT}"
-    )
-    await channel.send(content=member.mention, embeds=[embed, make_privacy_embed()], view=RulesView())
+    await channel.send(content=member.mention, embeds=make_onboarding_step1_embeds(member), view=RulesView())
 
     try:
         await member.send(
