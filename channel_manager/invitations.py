@@ -12,7 +12,7 @@ import aiohttp
 import discord
 
 from bot_core import bot, ADMIN_ID, TOKEN, logger
-from storage import edit_invite_requests, load_invite_requests, load_hidden_data, GRADE_CATEGORIES, INDEX_CHANNEL_NAME
+from storage import edit_invite_requests, load_invite_requests, load_hidden_data, personal_category_bases, INDEX_CHANNEL_NAME
 
 INVITE_MAX_AGE = 86400
 REVIEW_MAX_AGE = 7 * 86400
@@ -115,7 +115,7 @@ class InviteAPI:
 
 def select_invite_channel(guild):
     """一時的なようこそch・個人ch・非表示chを避け、招待作成権限のある安定チャンネルを選ぶ。"""
-    personal_bases = tuple(GRADE_CATEGORIES.values()) + ("日報_外部参加",)
+    personal_bases = personal_category_bases()
     hidden = load_hidden_data()
 
     def is_eligible(ch):

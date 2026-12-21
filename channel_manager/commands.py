@@ -13,10 +13,10 @@ from bot_core import bot, ADMIN_ID, START_TIME
 from events import cleanup_expired_hidden_channels
 from invitations import status_text
 from storage import (
-    GRADE_CATEGORIES,
     INDEX_CHANNEL_NAME,
     HIDDEN_RETENTION_DAYS,
     ERROR_LOG_FILE,
+    personal_category_bases,
     load_data,
     save_data,
     load_hidden_data,
@@ -313,7 +313,7 @@ async def update_index(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
 
     guild = interaction.guild
-    base_names = list(GRADE_CATEGORIES.values()) + ["日報_外部参加"]
+    base_names = personal_category_bases()
     updated = []
     for category in guild.categories:
         if is_personal_channel_category(category.name, base_names):
@@ -345,7 +345,7 @@ async def cleanup_ghost_permissions(interaction: discord.Interaction, dry_run: b
         await guild.chunk(cache=True)
 
     kept_data = load_kept_data()
-    base_names = list(GRADE_CATEGORIES.values()) + ["日報_外部参加"]
+    base_names = personal_category_bases()
     found = []
 
     for category in guild.categories:
@@ -405,7 +405,7 @@ async def audit_data(interaction: discord.Interaction):
     data = load_data()
     hidden_data = load_hidden_data()
     kept_data = load_kept_data()
-    base_names = list(GRADE_CATEGORIES.values()) + ["日報_外部参加"]
+    base_names = personal_category_bases()
 
     issues = []
 
@@ -548,7 +548,10 @@ async def mydata(interaction: discord.Interaction):
 
     embed.add_field(
         name="保存されている情報",
-        value="Botが保持しているのは、あなたのDiscordユーザーIDと個人チャンネルIDの紐付けのみです。",
+        value=(
+            "個人チャンネル管理では、DiscordユーザーIDと個人チャンネルIDの紐付け・"
+            "退出時の非表示/公開アーカイブ記録を保持します（詳細は `/privacy` をご確認ください）。"
+        ),
         inline=False
     )
     embed.set_footer(text="自分のチャンネル内容の受け取りは /export_my_channel、記録の削除は /delete_my_data から行えます。")

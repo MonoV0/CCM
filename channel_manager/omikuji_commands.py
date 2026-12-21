@@ -6,7 +6,7 @@ import discord
 from discord import app_commands
 
 from bot_core import bot, ADMIN_ID, logger
-from storage import load_data, load_hidden_data, GRADE_CATEGORIES, INDEX_CHANNEL_NAME
+from storage import load_data, load_hidden_data, personal_category_bases, INDEX_CHANNEL_NAME
 from utils import is_personal_channel_category
 from omikuji import collect, workbook_bytes
 
@@ -53,7 +53,7 @@ async def omikuji_export(interaction: discord.Interaction,
             file=discord.File(io.BytesIO(job['file']), filename='omikuji.xlsx'), ephemeral=True)
         return
     known = {int(cid) for cid in load_data().values()} | {int(cid) for cid in load_hidden_data()}
-    personal_bases = list(GRADE_CATEGORIES.values()) + ['日報_外部参加']
+    personal_bases = personal_category_bases()
     channels = [
         c for c in interaction.guild.text_channels
         if c.name != INDEX_CHANNEL_NAME and (

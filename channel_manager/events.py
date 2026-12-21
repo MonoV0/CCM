@@ -14,7 +14,6 @@ from bot_core import bot, ADMIN_ID, logger, notify_admin_error
 from timeline import TimelineBoundaryError
 from storage import (
     HIDDEN_DATA_LOCK,
-    RULES_TEXT,
     HIDDEN_RETENTION_DAYS,
     load_data,
     save_data,
@@ -27,8 +26,7 @@ from utils import (
     bot_channel_overwrite,
     get_existing_channel,
     hide_channel_from_others,
-    make_embed,
-    make_privacy_embed,
+    make_onboarding_step1_embeds,
     refresh_existing_channel_indexes,
 )
 from views import RulesView, ApprovalView, register_onboarding_views
@@ -139,12 +137,7 @@ async def on_member_join(member):
         overwrites=overwrites
     )
 
-    embed = make_embed(
-        step=1,
-        title="📋 利用規約",
-        description=f"{member.mention} ようこそ！\nまず以下の利用規約とデータの取り扱いについてお読みください。\n\n{RULES_TEXT}"
-    )
-    await channel.send(content=member.mention, embeds=[embed, make_privacy_embed()], view=RulesView())
+    await channel.send(content=member.mention, embeds=make_onboarding_step1_embeds(member), view=RulesView())
 
 
 @tasks.loop(hours=24)
